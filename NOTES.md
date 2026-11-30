@@ -61,3 +61,13 @@
    - Out of **45 extracted line items**, **0** had hallucinated SKUs (thanks to the explicit `"Never guess a SKU"` schema rule), while **26/45 items (57.8%)** described products in words (`"2-inch brass ball valves"`, `"high-vis safety vests"`) and remained `sku: null`. Structured extraction alone cannot resolve natural-language product names to catalog SKUs without catalog search/tool use (Challenges 4–5).
 2. **Unsourced policy question in `desk chat`:**
    - Asked about Meridian's hydraulic equipment restocking fee and damaged-freight claim window. Desk declined to invent numbers, but offered generic industry advice without citing any Meridian policy documents—motivating RAG over Meridian's policy docs in Challenge 4.
+## Challenge 4: Naive RAG (`desk ingest` & `desk ask --debug`)
+- **Setup:** Used ChromaDB (`.chroma_db/`) with local embeddings and `global.anthropic.claude-sonnet-5-5` for cited answers.
+- **Idempotency:** Repeated `desk ingest` runs always keep the exact same 5 chunks with zero duplicates.
+- **Honest Retrieval Score (6.5 / 10):**
+  - Found the right chunk 5/5 times (100%), largely because top-4 pulls 4 out of 5 total chunks.
+  - Only 7 out of 20 retrieved chunks (35%) were actually needed; 13 were noise.
+  - Exact SKU code (`MS-VLV-0200`) scored much lower similarity (`0.4151`) than plain-English questions (`0.6619`).
+- **Break-It Findings:**
+  - Surfaced policy conflicts cleanly (`5 business days` in `returns.md` vs `7 calendar days` in `shipping.md`).
+  - Vague follow-ups (`"for bulk?"`) are searched without previous chat context, and storing 4 full chunks per chat turn bloats token usage quickly.

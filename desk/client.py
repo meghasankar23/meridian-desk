@@ -76,7 +76,6 @@ def ask_once(question: str, model_id: str | None = None, temperature: float | No
                 f"Bedrock API error ({error_code}) after {attempt + 1} attempt(s): {e}"
             ) from e
 
-    # 3. Extract Response, Tokens, Latency & Cost
     latency = time.perf_counter() - start
     content_blocks = response["output"]["message"]["content"]
     answer = "".join(block.get("text", "") for block in content_blocks)
@@ -96,9 +95,14 @@ def ask_once(question: str, model_id: str | None = None, temperature: float | No
     }
 
 
-def stream_chat(messages: list[dict], model_id: str | None = None) -> dict:
+def stream_chat(
+    messages: list[dict],
+    model_id: str | None = None,
+    system_prompt: list[dict] | None = None,
+) -> dict:
     client, resolved_model_id = _get_client_and_model(model_id)
     inference_config = {"maxTokens": 2048}
+    active_system = system_prompt if system_prompt is not None else SYSTEM_PROMPT
 
     start = time.perf_counter()
     response = None
@@ -107,7 +111,7 @@ def stream_chat(messages: list[dict], model_id: str | None = None) -> dict:
         try:
             response = client.converse_stream(
                 modelId=resolved_model_id,
-                system=SYSTEM_PROMPT,
+                system=active_system,
                 messages=messages,
                 inferenceConfig=inference_config,
             )
@@ -142,7 +146,7 @@ def stream_chat(messages: list[dict], model_id: str | None = None) -> dict:
             input_tokens = usage.get("inputTokens", 0)
             output_tokens = usage.get("outputTokens", 0)
 
-    print()  # Final newline after streaming finishes
+    print()
     latency = time.perf_counter() - start
     cost = (input_tokens * 2.00 / 1_000_000) + (output_tokens * 10.00 / 1_000_000)
 

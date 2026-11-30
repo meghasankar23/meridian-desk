@@ -5,6 +5,7 @@ import sys
 from desk.client import ask_once, stream_chat
 from desk.extractor import extract_email
 from desk.eval import evaluate_results
+from desk.rag import RAG_SYSTEM_PROMPT, ask_with_rag, ingest_policies, retrieve_chunks
 
 SESSIONS_DIR = Path("sessions")
 MAX_HISTORY_TOKENS = 6000  # Sliding window budget (~24,000 chars)
@@ -22,7 +23,6 @@ def estimate_tokens(messages: list[dict]) -> int:
 def trim_history(messages: list[dict], max_tokens: int = MAX_HISTORY_TOKENS) -> int:
     """Drop oldest (user, assistant) pairs after the pinned first turn when over budget."""
     dropped_turns = 0
-    # Keep messages[0:2] pinned (first user + first assistant exchange)
     while estimate_tokens(messages) > max_tokens and len(messages) > 4:
         del messages[2:4]
         dropped_turns += 1
@@ -49,11 +49,16 @@ def load_session(name: str) -> tuple[list[dict], dict]:
     )
 
 
-def run_chat(model_id: str | None = None) -> None:
+def run_chat(
+    model_id: str | None = None,
+    use_rag: bool = False,
+    debug: bool = False,
+) -> None:
     messages: list[dict] = []
     totals = {"input_tokens": 0, "output_tokens": 0, "cost": 0.0}
 
-    print("Desk Chat (Meridian Supply Co.)")
+    mode_label = " [RAG Policy Mode]" if use_rag else ""
+    print(f"Desk Chat (Meridian Supply Co.){mode_label}")
     print("Commands: /reset | /save <name> | /load <name> | exit\n")
 
     while True:
@@ -98,8 +103,29 @@ def run_chat(model_id: str | None = None) -> None:
                 print(f"[Unknown command: {cmd}. Available: /reset, /save <name>, /load <name>]\n")
             continue
 
-        # Append user turn and enforce sliding window
-        messages.append({"role": "user", "content": [{"text": user_input}]})
+        # In Naive RAG chat mode, embed ONLY the raw user turn and attach top-4 chunks
+        if use_rag:
+            try:
+                hits = retrieve_chunks(question=user_input, top_k=4)
+            except RuntimeError as e:
+                print(f"[Error: {e}]\n")
+                continue
+
+            if debug:
+                print("=== Retrieved Chunks (--debug) ===")
+                for rank, h in enumerate(hits, start=1):
+                    preview = h["text"].replace("\n", " ")[:100]
+                    print(f"  {rank}. [{h['id']}] sim={h['similarity']:.4f} | {preview}...")
+                print("==================================")
+
+            ctx = "\n\n---\n\n".join(f"[{h['id']}]\n{h['text']}" for h in hits)
+            turn_text = f"CONTEXT CHUNKS:\n{ctx}\n\n---\n\nQUESTION: {user_input}"
+            active_system = RAG_SYSTEM_PROMPT
+        else:
+            turn_text = user_input
+            active_system = None
+
+        messages.append({"role": "user", "content": [{"text": turn_text}]})
         dropped = trim_history(messages)
         if dropped:
             print(f"[Window trimmed {dropped} oldest turn(s) to stay within token budget]")
@@ -107,9 +133,13 @@ def run_chat(model_id: str | None = None) -> None:
         # Stream assistant response
         print("Desk: ", end="", flush=True)
         try:
-            result = stream_chat(messages=messages, model_id=model_id)
+            result = stream_chat(
+                messages=messages,
+                model_id=model_id,
+                system_prompt=active_system,
+            )
         except RuntimeError as e:
-            messages.pop()  # Roll back failed user turn so history stays valid
+            messages.pop()
             print(f"\n[Error: {e}]\n")
             continue
 
@@ -195,18 +225,28 @@ def run_extract(
 
 
 def main():
-    parser = argparse.ArgumentParser(prog="desk", description="Desk CLI - Customer operations assistant for Meridian Supply Co.")
+    parser = argparse.ArgumentParser(
+        prog="desk",
+        description="Desk CLI - Customer operations assistant for Meridian Supply Co.",
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    # 'ask' subcommand (Challenge 1)
-    ask_parser = subparsers.add_parser("ask", help="Ask Desk a single question")
+    # 'ingest' subcommand (Challenge 4)
+    ingest_parser = subparsers.add_parser("ingest", help="Chunk, embed, and index policies/ into ChromaDB")
+    ingest_parser.add_argument("--dir", type=Path, default=Path("policies"), help="Policy markdown directory")
+
+    # 'ask' subcommand (Challenge 1 + Challenge 4 RAG)
+    ask_parser = subparsers.add_parser("ask", help="Ask Desk a question grounded in policies/")
     ask_parser.add_argument("question", help="The question to ask")
     ask_parser.add_argument("--model", default=None, help="Override Bedrock model ID")
     ask_parser.add_argument("--temperature", type=float, default=None, help="Sampling temperature")
+    ask_parser.add_argument("--debug", action="store_true", help="Print retrieved chunks and similarity scores")
 
-    # 'chat' subcommand (Challenge 2)
+    # 'chat' subcommand (Challenge 2 + Challenge 4 --rag)
     chat_parser = subparsers.add_parser("chat", help="Start an interactive conversation with Desk")
     chat_parser.add_argument("--model", default=None, help="Override Bedrock model ID")
+    chat_parser.add_argument("--rag", action="store_true", help="Ground responses in policies/ via Naive RAG")
+    chat_parser.add_argument("--debug", action="store_true", help="Print retrieved chunks in --rag chat mode")
 
     # 'extract' subcommand (Challenge 3)
     extract_parser = subparsers.add_parser("extract", help="Batch-extract structured order JSON from emails")
@@ -223,19 +263,41 @@ def main():
 
     args = parser.parse_args()
 
-    if args.command == "ask":
+    if args.command == "ingest":
         try:
-            result = ask_once(question=args.question, model_id=args.model, temperature=args.temperature)
+            stats = ingest_policies(policies_dir=args.dir)
+        except FileNotFoundError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+        print(
+            f"Ingested {stats['files_processed']} files -> "
+            f"{stats['chunks_upserted']} chunks upserted (total in DB: {stats['total_in_db']})."
+        )
+    elif args.command == "ask":
+        try:
+            result = ask_with_rag(
+                question=args.question,
+                model_id=args.model,
+                temperature=args.temperature,
+            )
         except RuntimeError as e:
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
+
+        if args.debug:
+            print("=== Retrieved Chunks (--debug) ===")
+            for rank, chunk in enumerate(result["chunks"], start=1):
+                preview = chunk["text"].replace("\n", " ")[:120]
+                print(f"  {rank}. [{chunk['id']}] similarity={chunk['similarity']:.4f} | {preview}...")
+            print("==================================\n")
+
         print(result["answer"])
         print(
             f"\n[Tokens: {result['input_tokens']} in / {result['output_tokens']} out | "
             f"Latency: {result['latency']:.2f}s | Est. Cost: ${result['cost']:.6f}]"
         )
     elif args.command == "chat":
-        run_chat(model_id=args.model)
+        run_chat(model_id=args.model, use_rag=args.rag, debug=args.debug)
     elif args.command == "extract":
         run_extract(
             input_path=args.input,
