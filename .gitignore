@@ -5,3 +5,4 @@ __pycache__/
 *.egg-info/
 test_auth.py.idea/
 .idea/
+sessions/
