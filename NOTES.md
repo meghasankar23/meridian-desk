@@ -39,3 +39,25 @@
 2. **40-turn conversation & token growth:**
    - Simulated 40 turns with `WH-409` and `4 PM` dock closing stated in turns 2–3, followed by 36 single-number turns.
    - **Result:** Per-turn input tokens grew linearly (`128` -> `1,409` in/turn), consuming `36,821` total input tokens (`$0.082782`). Because total history stayed under the `6,000`-token sliding window, Turn 40 still recalled `WH-409` and `4 PM`—demonstrating the core trade-off between paying $O(N^2)$ input token costs versus losing early non-pinned facts once `trim_history` drops older turns (revisited in Challenge 9).
+
+
+## Challenge 3: Structured Outputs (`ch03`)
+
+### Outcomes ("Done When")
+1. **Strict `OrderRequest` schema (`desk/schemas.py`):** Defined Pydantic models (`OrderRequest` and `LineItem`) with typed fields (`customer`, `primary_intent`, `secondary_intents`, `line_items`, `requested_date`, `urgency`, `confidence`) and deduplicated multi-intent handling.
+2. **Constrained JSON Schema extraction + 2-attempt auto-repair (`desk/extractor.py`):** Used Bedrock `converse` `outputConfig.textFormat` (`type="json_schema"`) after stripping unsupported numeric bounds (`exclusiveMinimum`/`minimum`/`maximum`) and enforcing `additionalProperties: false`, while keeping local Pydantic validation + a 2-attempt error-feedback repair loop and `needs_review.jsonl` fallback.
+3. **Batch extraction (`desk extract`):** Processed all 30 emails in `data/emails.jsonl` -> **30/30 valid JSON** (`0` in `needs_review.jsonl`, `0` repairs needed) in `77.59s` for `$0.131350` (`$0.004378`/email).
+4. **One-command accuracy evaluation (`desk eval`):** Evaluated against 15 hand-labeled records in `data/ground_truth.jsonl`:
+   - `customer`: 15/15 (100.0%)
+   - `primary_intent`: 14/15 (93.3%) — `email_08` flipped primary vs. secondary intent (`order` vs `status`)
+   - `all_intents_set`: 15/15 (100.0%)
+   - `line_items`: 15/15 (100.0%)
+   - `requested_date`: 13/15 (86.7%) — surface phrasing variance (`"ASAP"` vs `"tomorrow morning"`, `"anytime next week"` vs `"next week"`)
+   - `urgency`: 15/15 (100.0%)
+   - **Overall:** **87/90 (96.7%)**
+
+### Break It Experiments
+1. **Unresolved word-only products vs. `data/catalog.csv`:**
+   - Out of **45 extracted line items**, **0** had hallucinated SKUs (thanks to the explicit `"Never guess a SKU"` schema rule), while **26/45 items (57.8%)** described products in words (`"2-inch brass ball valves"`, `"high-vis safety vests"`) and remained `sku: null`. Structured extraction alone cannot resolve natural-language product names to catalog SKUs without catalog search/tool use (Challenges 4–5).
+2. **Unsourced policy question in `desk chat`:**
+   - Asked about Meridian's hydraulic equipment restocking fee and damaged-freight claim window. Desk declined to invent numbers, but offered generic industry advice without citing any Meridian policy documents—motivating RAG over Meridian's policy docs in Challenge 4.

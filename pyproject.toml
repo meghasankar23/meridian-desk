@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "meridian-desk"
 version = "0.1.0"
-dependencies = ["boto3", "python-dotenv"]
+dependencies = ["boto3", "python-dotenv", "pydantic>=2.0"]
 
 [project.scripts]
 desk = "desk.cli:main"

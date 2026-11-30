@@ -6,3 +6,5 @@ __pycache__/
 test_auth.py.idea/
 .idea/
 sessions/
+results.jsonl
+needs_review.jsonl

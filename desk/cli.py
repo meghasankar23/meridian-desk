@@ -3,6 +3,8 @@ import json
 from pathlib import Path
 import sys
 from desk.client import ask_once, stream_chat
+from desk.extractor import extract_email
+from desk.eval import evaluate_results
 
 SESSIONS_DIR = Path("sessions")
 MAX_HISTORY_TOKENS = 6000  # Sliding window budget (~24,000 chars)
@@ -124,6 +126,74 @@ def run_chat(model_id: str | None = None) -> None:
         )
 
 
+def run_extract(
+    input_path: Path,
+    output_path: Path,
+    review_path: Path,
+    model_id: str | None = None,
+) -> None:
+    if not input_path.exists():
+        print(f"Error: Input file not found: {input_path}", file=sys.stderr)
+        sys.exit(1)
+
+    emails = [
+        json.loads(line)
+        for line in input_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+    valid_records = []
+    review_records = []
+    total_in = 0
+    total_out = 0
+    total_cost = 0.0
+    total_latency = 0.0
+
+    print(f"Extracting {len(emails)} emails from {input_path}...\n")
+
+    for idx, email in enumerate(emails, start=1):
+        res = extract_email(email=email, model_id=model_id)
+        total_in += res["input_tokens"]
+        total_out += res["output_tokens"]
+        total_cost += res["cost"]
+        total_latency += res["latency"]
+
+        if res["status"] == "valid":
+            record = {"email_id": res["email_id"], **res["data"]}
+            valid_records.append(record)
+            data = res["data"]
+            intents = [data["primary_intent"]] + data["secondary_intents"]
+            print(
+                f"[{idx}/{len(emails)}] {res['email_id']} -> VALID | "
+                f"intents={intents} | items={len(data['line_items'])} | "
+                f"repairs={res['repairs_used']} | ${res['cost']:.5f}"
+            )
+        else:
+            review_records.append(res)
+            print(
+                f"[{idx}/{len(emails)}] {res['email_id']} -> NEEDS_REVIEW | "
+                f"repairs={res['repairs_used']} | error={res['error'][:80]}"
+            )
+
+    output_path.write_text(
+        "\n".join(json.dumps(r) for r in valid_records) + ("\n" if valid_records else ""),
+        encoding="utf-8",
+    )
+    review_path.write_text(
+        "\n".join(json.dumps(r) for r in review_records) + ("\n" if review_records else ""),
+        encoding="utf-8",
+    )
+
+    avg_cost = total_cost / len(emails) if emails else 0.0
+    print("\n--- Batch Extraction Summary ---")
+    print(f"Total emails:   {len(emails)}")
+    print(f"Valid (JSON):   {len(valid_records)} -> {output_path}")
+    print(f"Needs review:   {len(review_records)} -> {review_path}")
+    print(f"Total tokens:   {total_in} in / {total_out} out")
+    print(f"Total latency:  {total_latency:.2f}s")
+    print(f"Total cost:     ${total_cost:.6f} (avg ${avg_cost:.6f}/email)")
+
+
 def main():
     parser = argparse.ArgumentParser(prog="desk", description="Desk CLI - Customer operations assistant for Meridian Supply Co.")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -137,6 +207,19 @@ def main():
     # 'chat' subcommand (Challenge 2)
     chat_parser = subparsers.add_parser("chat", help="Start an interactive conversation with Desk")
     chat_parser.add_argument("--model", default=None, help="Override Bedrock model ID")
+
+    # 'extract' subcommand (Challenge 3)
+    extract_parser = subparsers.add_parser("extract", help="Batch-extract structured order JSON from emails")
+    extract_parser.add_argument("--input", type=Path, default=Path("data/emails.jsonl"), help="Input JSONL file")
+    extract_parser.add_argument("--output", type=Path, default=Path("results.jsonl"), help="Output valid JSONL file")
+    extract_parser.add_argument("--review", type=Path, default=Path("needs_review.jsonl"), help="Failed records JSONL")
+    extract_parser.add_argument("--model", default=None, help="Override Bedrock model ID")
+
+    # 'eval' subcommand (Challenge 3)
+    eval_parser = subparsers.add_parser("eval", help="Evaluate extracted results against ground truth")
+    eval_parser.add_argument("--results", type=Path, default=Path("results.jsonl"), help="Extracted results JSONL")
+    eval_parser.add_argument("--truth", type=Path, default=Path("data/ground_truth.jsonl"),
+                             help="Hand-labeled ground truth JSONL")
 
     args = parser.parse_args()
 
@@ -153,6 +236,15 @@ def main():
         )
     elif args.command == "chat":
         run_chat(model_id=args.model)
+    elif args.command == "extract":
+        run_extract(
+            input_path=args.input,
+            output_path=args.output,
+            review_path=args.review,
+            model_id=args.model,
+        )
+    elif args.command == "eval":
+        evaluate_results(results_path=args.results, truth_path=args.truth)
 
 
 if __name__ == "__main__":
