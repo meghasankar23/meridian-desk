@@ -122,3 +122,20 @@
   | With `--plan` (`manage_todo`) | 6 | 33,744 | 2,309 | 30.25s | $0.090578 |
 - **Break-It Takeaway ($M \times N$ Glue Problem):**
   - Sharing Desk's tools with a teammate's IDE or connecting 5 agents across 10 external systems requires $5 \times 10 = 50$ bespoke integrations without a standard protocol—motivating MCP in Challenge 8.
+
+## Challenge 8: Model Context Protocol (`mcp_server/meridian_ops.py` & `desk/mcp_client.py`)
+- **MCP Server (`mcp_server/meridian_ops.py`, MCP SDK v2.3.0):**
+  - Exposes all 7 Meridian tools with `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`) and `structuredContent`.
+  - Exposes policy documents as MCP Resources (`policy://shipping.md`, `policy://returns.md`, `policy://pricing_and_catalog.md`, `policy://warranty_and_equipment.md`).
+  - Exposes reusable workflow prompt `delay-apology(customer_name, order_id)`.
+  - Supports both `stdio` and stateless `2026-07-28` Streamable HTTP (`POST /mcp`) with `Origin` validation and Bearer token scope enforcement (`401` unauthenticated, `403` when `read` token calls write tool `draft_email`, `200` with `admin` token).
+- **Pure MCP Client (`desk/mcp_client.py`, `desk/agent.py`, `mcp_servers.json`):**
+  - Removed all direct `desk.tools` imports from `desk/agent.py` (zero hard-coded business tools).
+  - Connected both `meridian-ops` (7 tools) and third-party `@modelcontextprotocol/server-filesystem` (`mcp-server-filesystem`, 14 tools) for 21 dynamically discovered tools.
+  - Verified off-the-shelf client config (`claude_desktop_config.example.json`).
+- **STRETCH (Stateless Round-Robin Load Balancing):**
+  - Verified alternating requests across `meridian-ops-A` (`:8765`) and `meridian-ops-B` (`:8766`) behind a round-robin proxy (`:8760`) with zero session stickiness.
+- **Break-It Takeaways (Setting Up Challenge 9):**
+  - Connecting 5 servers (55 tools) consumes ~5,000–9,500+ input tokens on every step before the user even speaks.
+  - Multi-step raw JSON tool results accumulate rapidly in `messages` (47,728 input tokens over 6 steps in the Apex + filesystem run).
+  - Restarting the CLI wipes all conversational state—motivating persistent memory in Challenge 9.

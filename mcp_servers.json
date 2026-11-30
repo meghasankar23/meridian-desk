@@ -1,0 +1,27 @@
+{
+  "mcpServers": {
+    "meridian-ops": {
+      "transport": "stdio",
+      "command": ".venv/bin/python",
+      "args": ["-m", "mcp_server.meridian_ops", "--transport", "stdio"],
+      "enabled": true
+    },
+    "meridian-ops-http": {
+      "transport": "http",
+      "url": "http://127.0.0.1:8765/mcp",
+      "headers": {
+        "Authorization": "Bearer meridian-admin-token"
+      },
+      "enabled": false
+    },
+    "filesystem": {
+      "transport": "stdio",
+      "command": "mcp-server-filesystem",
+      "args": [
+        "./outbox",
+        "./policies"
+      ],
+      "enabled": true
+    }
+  }
+}

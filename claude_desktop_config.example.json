@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "meridian-ops": {
+      "command": "/home/megha/meridian-desk/.venv/bin/python",
+      "args": ["-m", "mcp_server.meridian_ops", "--transport", "stdio"],
+      "cwd": "/home/megha/meridian-desk"
+    },
+    "filesystem": {
+      "command": "mcp-server-filesystem",
+      "args": [
+        "/home/megha/meridian-desk/outbox",
+        "/home/megha/meridian-desk/policies"
+      ]
+    }
+  }
+}
