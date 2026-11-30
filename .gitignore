@@ -1,0 +1,7 @@
+.env
+*.csv
+.venv/
+__pycache__/
+*.egg-info/
+test_auth.py.idea/
+.idea/

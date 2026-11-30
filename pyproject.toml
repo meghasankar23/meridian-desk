@@ -1,0 +1,11 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "meridian-desk"
+version = "0.1.0"
+dependencies = ["boto3", "python-dotenv"]
+
+[project.scripts]
+desk = "desk.cli:main"
