@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 import json
 import operator
 from pathlib import Path
+import re
 import sqlite3
 import time
 from typing import Any
@@ -10,6 +11,7 @@ from desk.rag import retrieve_chunks
 
 DB_PATH = Path("data/meridian.db")
 TOOL_LOG_PATH = Path("logs/tool_calls.jsonl")
+OUTBOX_DIR = Path("outbox")
 
 # Safe AST operators for deterministic math (no eval())
 _SAFE_BIN_OPS = {
@@ -156,6 +158,85 @@ def get_order(order_id: str) -> dict[str, Any]:
     }
 
 
+def search_orders(
+    customer_name: str | None = None,
+    status: str | None = None,
+    min_days_delayed: int | None = None,
+) -> dict[str, Any]:
+    """Search customer orders by customer name, status, and/or minimum delay days, including line items."""
+    sql = """
+        SELECT order_id, customer_name, status, carrier, tracking_number,
+               order_date, promised_delivery_date, days_delayed, notes
+        FROM orders
+        WHERE 1=1
+    """
+    params: list[Any] = []
+
+    if customer_name is not None and str(customer_name).strip():
+        sql += " AND LOWER(customer_name) LIKE LOWER(?)"
+        params.append(f"%{str(customer_name).strip()}%")
+
+    if status is not None and str(status).strip():
+        sql += " AND LOWER(status) = LOWER(?)"
+        params.append(str(status).strip())
+
+    if min_days_delayed is not None:
+        try:
+            min_delay = int(min_days_delayed)
+        except (TypeError, ValueError) as e:
+            raise ValueError("'min_days_delayed' must be an integer.") from e
+        sql += " AND days_delayed >= ?"
+        params.append(min_delay)
+
+    sql += " ORDER BY days_delayed DESC, order_id ASC"
+
+    with _connect_db() as conn:
+        order_rows = conn.execute(sql, params).fetchall()
+        results: list[dict[str, Any]] = []
+        for o in order_rows:
+            item_rows = conn.execute(
+                """
+                SELECT oi.sku, ci.name, oi.qty, oi.unit_price_usd
+                FROM order_items oi
+                LEFT JOIN catalog_inventory ci ON oi.sku = ci.sku
+                WHERE oi.order_id = ?
+                """,
+                (o["order_id"],),
+            ).fetchall()
+            results.append(
+                {
+                    "order_id": o["order_id"],
+                    "customer_name": o["customer_name"],
+                    "status": o["status"],
+                    "carrier": o["carrier"],
+                    "tracking_number": o["tracking_number"],
+                    "order_date": o["order_date"],
+                    "promised_delivery_date": o["promised_delivery_date"],
+                    "days_delayed": int(o["days_delayed"]),
+                    "notes": o["notes"],
+                    "items": [
+                        {
+                            "sku": r["sku"],
+                            "name": r["name"] or r["sku"],
+                            "qty": int(r["qty"]),
+                            "unit_price_usd": float(r["unit_price_usd"]),
+                        }
+                        for r in item_rows
+                    ],
+                }
+            )
+
+    return {
+        "filters": {
+            "customer_name": customer_name,
+            "status": status,
+            "min_days_delayed": min_days_delayed,
+        },
+        "count": len(results),
+        "orders": results,
+    }
+
+
 def search_catalog(query: str, filters: dict[str, Any] | None = None) -> dict[str, Any]:
     """Search the product catalog by keyword/SKU with optional filters (category, max_price, in_stock_only)."""
     if not isinstance(query, str):
@@ -226,16 +307,101 @@ def search_policies(query: str) -> dict[str, Any]:
     }
 
 
+def draft_email(to: str, subject: str, body: str) -> dict[str, Any]:
+    """Save a drafted customer email to outbox/ without sending anything externally."""
+    if not isinstance(to, str) or not to.strip():
+        raise ValueError("'to' must be a non-empty recipient name or email address.")
+    if not isinstance(subject, str) or not subject.strip():
+        raise ValueError("'subject' must be a non-empty subject line.")
+    if not isinstance(body, str) or not body.strip():
+        raise ValueError("'body' must be a non-empty email body.")
+
+    OUTBOX_DIR.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    slug = re.sub(r"[^a-zA-Z0-9]+", "_", subject.strip().lower()).strip("_")[:40] or "draft"
+    filename = f"{ts}_{slug}.md"
+    file_path = OUTBOX_DIR / filename
+
+    content = (
+        f"To: {to.strip()}\n"
+        f"Subject: {subject.strip()}\n"
+        f"Created-UTC: {ts}\n"
+        f"Status: DRAFT (NOT SENT)\n"
+        f"---\n\n"
+        f"{body.strip()}\n"
+    )
+    file_path.write_text(content, encoding="utf-8")
+
+    return {
+        "status": "draft_saved",
+        "sent": False,
+        "file_path": str(file_path),
+        "to": to.strip(),
+        "subject": subject.strip(),
+        "body_chars": len(body.strip()),
+    }
+
+
+
+def manage_todo(items: list[dict[str, Any]]) -> dict[str, Any]:
+    """Create or update an ordered task checklist to plan multi-step execution before acting."""
+    if not isinstance(items, list) or not items:
+        raise ValueError("'items' must be a non-empty list of {'task': str, 'status': 'pending'|'done'} objects.")
+    normalized = []
+    for idx, item in enumerate(items, start=1):
+        if not isinstance(item, dict) or "task" not in item:
+            raise ValueError(f"Item {idx} must be an object with 'task' and 'status'.")
+        status = str(item.get("status", "pending")).lower()
+        if status not in {"pending", "in_progress", "done"}:
+            status = "pending"
+        normalized.append({"step": idx, "task": str(item["task"]), "status": status})
+    done_count = sum(1 for x in normalized if x["status"] == "done")
+    return {
+        "total_tasks": len(normalized),
+        "completed": done_count,
+        "remaining": len(normalized) - done_count,
+        "checklist": normalized,
+    }
+
+
 BEDROCK_TOOL_CONFIG: dict[str, Any] = {
     "tools": [
+        {
+            "toolSpec": {
+                "name": "manage_todo",
+                "description": (
+                    "Create or update a structured step-by-step checklist (todo list) of subtasks before executing "
+                    "complex multi-step requests, and mark items 'done' as you progress."
+                ),
+                "inputSchema": {
+                    "json": {
+                        "type": "object",
+                        "properties": {
+                            "items": {
+                                "type": "array",
+                                "description": "Ordered list of subtasks with 'task' and 'status' ('pending', 'in_progress', or 'done').",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "task": {"type": "string"},
+                                        "status": {"type": "string"},
+                                    },
+                                    "required": ["task", "status"],
+                                },
+                            }
+                        },
+                        "required": ["items"],
+                    }
+                },
+            }
+        },
         {
             "toolSpec": {
                 "name": "get_order",
                 "description": (
                     "Look up live status, carrier tracking number, promised delivery date, delay days, "
-                    "customer name, and line-item SKUs for a specific Meridian Supply Co. order ID "
-                    "(for example, 'MS-10422'). Use this whenever the user asks about a specific order's "
-                    "location, shipment status, or delay."
+                    "customer name, and line-item SKUs for one specific Meridian Supply Co. order ID "
+                    "(for example, 'MS-10422'). Use this when you already know the exact order ID."
                 ),
                 "inputSchema": {
                     "json": {
@@ -243,10 +409,39 @@ BEDROCK_TOOL_CONFIG: dict[str, Any] = {
                         "properties": {
                             "order_id": {
                                 "type": "string",
-                                "description": "The Meridian order ID, e.g. 'MS-10422'.",
+                                "description": "The exact Meridian order ID, e.g. 'MS-10422'.",
                             }
                         },
                         "required": ["order_id"],
+                    }
+                },
+            }
+        },
+        {
+            "toolSpec": {
+                "name": "search_orders",
+                "description": (
+                    "Search and list customer orders filtered by customer_name, order status, and/or minimum delay days "
+                    "(min_days_delayed). Returns matching orders along with their line-item SKUs and quantities. "
+                    "Use this whenever searching by customer name (e.g., 'Apex Industries') or finding delayed orders."
+                ),
+                "inputSchema": {
+                    "json": {
+                        "type": "object",
+                        "properties": {
+                            "customer_name": {
+                                "type": "string",
+                                "description": "Customer company name or partial match, e.g. 'Apex Industries'.",
+                            },
+                            "status": {
+                                "type": "string",
+                                "description": "Optional order status such as 'delayed_backorder', 'in_transit', or 'delivered'.",
+                            },
+                            "min_days_delayed": {
+                                "type": "integer",
+                                "description": "Minimum number of days delayed (inclusive). For 'more than 5 days', pass 6.",
+                            },
+                        },
                     }
                 },
             }
@@ -257,7 +452,7 @@ BEDROCK_TOOL_CONFIG: dict[str, Any] = {
                 "description": (
                     "Check real-time warehouse inventory quantity, warehouse location, and restock ETA "
                     "for an exact product SKU (e.g. 'MS-VLV-0200' or legacy code 'VLV-200'). "
-                    "Use this whenever the user asks whether an item is in stock, available, or backordered."
+                    "Use this whenever checking whether an item is currently in stock or when it will restock."
                 ),
                 "inputSchema": {
                     "json": {
@@ -340,8 +535,8 @@ BEDROCK_TOOL_CONFIG: dict[str, Any] = {
                 "name": "search_policies",
                 "description": (
                     "Search Meridian Supply Co.'s official policy documents (returns, restocking fees, "
-                    "shipping & freight damage rules, bulk discount tiers, quote validity, and heavy equipment warranties). "
-                    "Use this whenever a question requires company rules, discount percentages, deadlines, or policy citations."
+                    "shipping & freight damage rules, backorder/delay clauses, bulk discount tiers, and heavy equipment warranties). "
+                    "Use this whenever a question requires company rules, deadlines, or policy citations. You may call it multiple times with refined queries."
                 ),
                 "inputSchema": {
                     "json": {
@@ -357,15 +552,47 @@ BEDROCK_TOOL_CONFIG: dict[str, Any] = {
                 },
             }
         },
+        {
+            "toolSpec": {
+                "name": "draft_email",
+                "description": (
+                    "Save a drafted email to the local outbox/ folder for human review without sending anything. "
+                    "Use this whenever asked to draft, prepare, or write an email or customer apology."
+                ),
+                "inputSchema": {
+                    "json": {
+                        "type": "object",
+                        "properties": {
+                            "to": {
+                                "type": "string",
+                                "description": "Recipient email address or customer contact name.",
+                            },
+                            "subject": {
+                                "type": "string",
+                                "description": "Clear, specific email subject line.",
+                            },
+                            "body": {
+                                "type": "string",
+                                "description": "Complete formatted email body including order details, stock status, and policy citations.",
+                            },
+                        },
+                        "required": ["to", "subject", "body"],
+                    }
+                },
+            }
+        },
     ]
 }
 
 _DISPATCH = {
     "check_stock": check_stock,
     "get_order": get_order,
+    "search_orders": search_orders,
     "search_catalog": search_catalog,
     "calculate": calculate,
     "search_policies": search_policies,
+    "draft_email": draft_email,
+    "manage_todo": manage_todo,
 }
 
 

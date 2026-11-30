@@ -103,3 +103,22 @@
   - Parallel tool calls in a single round verified (`3` `calculate` calls executed simultaneously in one round; `search_policies` + `search_catalog` executed simultaneously).
 - **Break-It Findings (Single-Round Limit):**
   - Multi-step dependent workflows ("For every Apex Industries order delayed > 5 days, check stock and draft an apology quoting the policy clause") require sequential rounds where Round N+1 depends on Round N's output—motivating a full multi-step agent loop (`while stop_reason == "tool_use"`) in Challenge 7.
+
+## Challenge 7: The Agent Loop, From Scratch (`desk/agent.py` & `desk/tools.py`)
+- **Pure-Python Multi-Step Agent Loop (`desk/agent.py`):** Built a ~160-line autonomous `while` loop without external agent frameworks. Calls Bedrock `converse()`, executes 1..N parallel tool calls per turn, appends `toolResult` blocks, and loops until `stopReason == "end_turn"`.
+- **4 Guardrails / Stop Conditions:**
+  1. `max_steps` (default `8`)
+  2. `max_cost_usd` budget ceiling (default `$0.10`, verified with `--max-cost 0.015` halting cleanly and summarizing partial progress)
+  3. Wall-clock `timeout_seconds` (default `45.0s`)
+  4. Duplicate `(tool_name, args)` loop detector blocking identical repeated tool calls
+- **New Tools & Agentic RAG:**
+  - `search_orders(customer_name, status, min_days_delayed)`: Queries SQLite orders + line items dynamically.
+  - `draft_email(to, subject, body)`: Safe write tool saving timestamped Markdown drafts to `outbox/` (`Status: DRAFT (NOT SENT)`).
+  - `search_policies(query)`: Used agentically inside the loop with query refinement (capped at 2 policy searches per run).
+- **STRETCH Benchmark (`manage_todo` Planning Tool vs. Direct Execution on Apex Industries Task):**
+  | Mode | Steps | Input Tokens | Output Tokens | Latency | Cost |
+  | :--- | :---: | :---: | :---: | :---: | :---: |
+  | Without `--plan` | 5 | 27,103 | 2,045 | 25.41s | $0.074656 |
+  | With `--plan` (`manage_todo`) | 6 | 33,744 | 2,309 | 30.25s | $0.090578 |
+- **Break-It Takeaway ($M \times N$ Glue Problem):**
+  - Sharing Desk's tools with a teammate's IDE or connecting 5 agents across 10 external systems requires $5 \times 10 = 50$ bespoke integrations without a standard protocol—motivating MCP in Challenge 8.

@@ -2,6 +2,7 @@ import argparse
 import json
 from pathlib import Path
 import sys
+from desk.agent import run_agent
 from desk.agent_tools import ask_with_tools_single_round
 from desk.client import ask_once, stream_chat
 from desk.extractor import extract_email
@@ -280,6 +281,16 @@ def main():
     tools_parser.add_argument("--model", default=None, help="Override Bedrock model ID")
     tools_parser.add_argument("--debug", action="store_true", help="Print tool calls and outputs")
 
+    # 'agent' subcommand (Challenge 7)
+    agent_parser = subparsers.add_parser("agent", help="Run the multi-step autonomous agent loop")
+    agent_parser.add_argument("goal", help="Task or goal for the agent")
+    agent_parser.add_argument("--model", default=None, help="Override Bedrock model ID")
+    agent_parser.add_argument("--max-steps", type=int, default=8, help="Max tool-use steps (default: 8)")
+    agent_parser.add_argument("--max-cost", type=float, default=0.10, help="Max USD spend budget (default: 0.05)")
+    agent_parser.add_argument("--timeout", type=float, default=45.0, help="Wall-clock timeout in seconds (default: 45)")
+    agent_parser.add_argument("--no-trace", action="store_true", help="Hide step-by-step trace")
+    agent_parser.add_argument("--plan", action="store_true", help="Require todo-list planning first")
+
     # 'extract' subcommand (Challenge 3)
     extract_parser = subparsers.add_parser("extract", help="Batch-extract structured order JSON from emails")
     extract_parser.add_argument("--input", type=Path, default=Path("data/emails.jsonl"), help="Input JSONL file")
@@ -344,6 +355,26 @@ def main():
         print(res["answer"])
         print(
             f"\n[Tools used: {len(res['tool_calls'])} | "
+            f"Tokens: {res['input_tokens']} in / {res['output_tokens']} out | "
+            f"Latency: {res['latency']:.2f}s | Cost: ${res['cost']:.6f}]"
+        )
+    elif args.command == "agent":
+        try:
+            res = run_agent(
+                goal=args.goal,
+                model_id=args.model,
+                max_steps=args.max_steps,
+                max_cost_usd=args.max_cost,
+                timeout_seconds=args.timeout,
+                trace=not args.no_trace,
+                plan_first=args.plan,
+            )
+        except RuntimeError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+        print(res["answer"])
+        print(
+            f"\n[Steps: {res['steps']} | "
             f"Tokens: {res['input_tokens']} in / {res['output_tokens']} out | "
             f"Latency: {res['latency']:.2f}s | Cost: ${res['cost']:.6f}]"
         )
