@@ -89,3 +89,17 @@
   - Multi-turn query rewriting (`rewrite_followup_query`) + storing clean user messages in `desk chat --rag` resolved vague follow-ups (`"for bulk?"`) and kept input tokens flat (`2,249 -> 2,271`).
 - **Break-It Findings (Boundary of Static RAG):**
   - Live order tracking (`MS-10422`), deterministic quote math (`340 units` = `18%` tier, `₹1,875` unverified currency), and order cancellation cannot be handled by static document retrieval—motivating Tool Use / Agents in Challenge 6.
+
+## Challenge 6: Tool Calling (`desk/tools.py`, `desk/agent_tools.py`, `scripts/seed_db.py`)
+- **Live SQLite Database (`data/meridian.db`):** Seeded `catalog_inventory`, `orders`, and `order_items` tables with live tracking (`MS-10422`), delayed Apex Industries orders (`MS-10388`, `MS-10395`), and SKU inventory/restock ETAs.
+- **5 JSON-Schema Tools (`desk/tools.py`):**
+  1. `get_order(order_id)`: Queries live order status, carrier tracking, delay days, and line items.
+  2. `check_stock(sku)`: Checks warehouse quantity, location, and restock ETA.
+  3. `search_catalog(query, filters)`: Searches SKUs/descriptions with optional `category`, `max_price`, and `in_stock_only` filters.
+  4. `calculate(expression)`: Safe AST-based arithmetic evaluator (no `eval()`).
+  5. `search_policies(query)`: Wraps Challenge 5's Hybrid + Rerank retriever.
+- **Reliability & Observability:**
+  - Every tool call is validated, wrapped in structured `status="error"` handling (verified with unknown order `MS-99999`), and logged to `logs/tool_calls.jsonl`.
+  - Parallel tool calls in a single round verified (`3` `calculate` calls executed simultaneously in one round; `search_policies` + `search_catalog` executed simultaneously).
+- **Break-It Findings (Single-Round Limit):**
+  - Multi-step dependent workflows ("For every Apex Industries order delayed > 5 days, check stock and draft an apology quoting the policy clause") require sequential rounds where Round N+1 depends on Round N's output—motivating a full multi-step agent loop (`while stop_reason == "tool_use"`) in Challenge 7.

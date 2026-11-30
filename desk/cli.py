@@ -2,6 +2,7 @@ import argparse
 import json
 from pathlib import Path
 import sys
+from desk.agent_tools import ask_with_tools_single_round
 from desk.client import ask_once, stream_chat
 from desk.extractor import extract_email
 from desk.eval import evaluate_results
@@ -273,6 +274,12 @@ def main():
     chat_parser.add_argument("--min-date", type=str, default=None, help="Filter policies by YYYY-MM-DD effective date")
     chat_parser.add_argument("--debug", action="store_true", help="Print retrieved chunks in --rag chat mode")
 
+    # 'tools' subcommand (Challenge 6)
+    tools_parser = subparsers.add_parser("tools", help="Ask Desk using live single-round tools")
+    tools_parser.add_argument("question", help="The question to ask")
+    tools_parser.add_argument("--model", default=None, help="Override Bedrock model ID")
+    tools_parser.add_argument("--debug", action="store_true", help="Print tool calls and outputs")
+
     # 'extract' subcommand (Challenge 3)
     extract_parser = subparsers.add_parser("extract", help="Batch-extract structured order JSON from emails")
     extract_parser.add_argument("--input", type=Path, default=Path("data/emails.jsonl"), help="Input JSONL file")
@@ -324,6 +331,22 @@ def main():
         )
     elif args.command == "chat":
         run_chat(model_id=args.model, use_rag=args.rag, debug=args.debug, min_effective_date=getattr(args, "min_date", None))
+    elif args.command == "tools":
+        try:
+            res = ask_with_tools_single_round(
+                question=args.question,
+                model_id=args.model,
+                debug=args.debug,
+            )
+        except RuntimeError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+        print(res["answer"])
+        print(
+            f"\n[Tools used: {len(res['tool_calls'])} | "
+            f"Tokens: {res['input_tokens']} in / {res['output_tokens']} out | "
+            f"Latency: {res['latency']:.2f}s | Cost: ${res['cost']:.6f}]"
+        )
     elif args.command == "extract":
         run_extract(
             input_path=args.input,
