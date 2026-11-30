@@ -11,3 +11,4 @@ needs_review.jsonl
 .chroma_db/
 data/*.db
 logs/
+outbox/
