@@ -9,3 +9,5 @@ sessions/
 results.jsonl
 needs_review.jsonl
 .chroma_db/
+data/*.db
+logs/
