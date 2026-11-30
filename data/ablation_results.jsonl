@@ -1,0 +1,5 @@
+{"step": 0, "label": "0. Naive RAG Baseline (Ch 04)", "recall_at_5": 0.975, "mrr": 0.835, "faithfulness": 1.000, "missed": ["Q30"]}
+{"step": 1, "label": "1. + Structure-Aware Chunking", "recall_at_5": 1.0, "mrr": 0.9083333333333332, "faithfulness": 1.0, "missed": []}
+{"step": 2, "label": "2. + Hybrid Search (BM25 + Dense RRF)", "recall_at_5": 1.0, "mrr": 0.9375, "faithfulness": 0.9, "missed": []}
+{"step": 3, "label": "3. + Reranking (20 -> 5)", "recall_at_5": 1.0, "mrr": 1.0, "faithfulness": 0.9, "missed": []}
+{"step": 4, "label": "4. + Metadata Date Preference", "recall_at_5": 1.0, "mrr": 1.0, "faithfulness": 0.9, "missed": []}

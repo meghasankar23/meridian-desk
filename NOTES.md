@@ -71,3 +71,21 @@
 - **Break-It Findings:**
   - Surfaced policy conflicts cleanly (`5 business days` in `returns.md` vs `7 calendar days` in `shipping.md`).
   - Vague follow-ups (`"for bulk?"`) are searched without previous chat context, and storing 4 full chunks per chat turn bloats token usage quickly.
+
+## Challenge 5: Advanced RAG, Measured (`desk/rag.py` & `desk/rag_eval.py`)
+- **Evaluation Harness (`data/golden_rag.jsonl`):** Built 40 golden questions mapped to exact source files and section headings across 21 structure-aware chunks, measuring Recall@5, MRR, and LLM-judged Faithfulness (plus manual spot-checks on Q19 and Q24).
+- **Ablation Table:**
+  | Step | Configuration | Recall@5 | MRR | Faithfulness |
+  | :--- | :--- | :---: | :---: | :---: |
+  | 0 | Naive RAG Baseline (Ch 04) | 0.975 | 0.835 | 1.000 |
+  | 1 | + Structure-Aware Chunking | 1.000 | 0.908 | 1.000 |
+  | 2 | + Hybrid Search (BM25 + Dense RRF) | 1.000 | 0.938 | 0.900 |
+  | 3 | + Reranking (20 -> 5) | 1.000 | 1.000 | 0.900 |
+  | 4 | + Metadata Date Preference | 1.000 | 1.000 | 0.900 |
+- **Key Improvements Verified:**
+  - Structure-aware chunking kept Markdown tables intact and prepended `[Document | Section | Effective Date]`, fixing Q30 (`Recall@5` `0.975 -> 1.000`).
+  - Hybrid Search (Okapi BM25 + ChromaDB cosine similarity via RRF) + Cross-chunk LLM Reranking (`20 -> 5`) pushed `MRR` to `1.000`.
+  - Metadata `effective_date` preference resolved the damaged-freight conflict (`7 calendar days` in Nov 2025 `shipping.md#sec-5` superseding `5 business days` in Mar 2024 `returns.md#sec-4`).
+  - Multi-turn query rewriting (`rewrite_followup_query`) + storing clean user messages in `desk chat --rag` resolved vague follow-ups (`"for bulk?"`) and kept input tokens flat (`2,249 -> 2,271`).
+- **Break-It Findings (Boundary of Static RAG):**
+  - Live order tracking (`MS-10422`), deterministic quote math (`340 units` = `18%` tier, `₹1,875` unverified currency), and order cancellation cannot be handled by static document retrieval—motivating Tool Use / Agents in Challenge 6.

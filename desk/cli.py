@@ -5,7 +5,13 @@ import sys
 from desk.client import ask_once, stream_chat
 from desk.extractor import extract_email
 from desk.eval import evaluate_results
-from desk.rag import RAG_SYSTEM_PROMPT, ask_with_rag, ingest_policies, retrieve_chunks
+from desk.rag import (
+    RAG_SYSTEM_PROMPT,
+    ask_with_rag,
+    ingest_policies,
+    retrieve_chunks,
+    rewrite_followup_query,
+)
 
 SESSIONS_DIR = Path("sessions")
 MAX_HISTORY_TOKENS = 6000  # Sliding window budget (~24,000 chars)
@@ -53,6 +59,7 @@ def run_chat(
     model_id: str | None = None,
     use_rag: bool = False,
     debug: bool = False,
+    min_effective_date: str | None = None,
 ) -> None:
     messages: list[dict] = []
     totals = {"input_tokens": 0, "output_tokens": 0, "cost": 0.0}
@@ -103,38 +110,54 @@ def run_chat(
                 print(f"[Unknown command: {cmd}. Available: /reset, /save <name>, /load <name>]\n")
             continue
 
-        # In Naive RAG chat mode, embed ONLY the raw user turn and attach top-4 chunks
+        # Store ONLY clean user question in history (prevents multi-turn chunk token bloat)
+        messages.append({"role": "user", "content": [{"text": user_input}]})
+        dropped = trim_history(messages)
+        if dropped:
+            print(f"[Window trimmed {dropped} oldest turn(s) to stay within token budget]")
+
+        request_messages = list(messages)
         if use_rag:
             try:
-                hits = retrieve_chunks(question=user_input, top_k=4)
+                standalone_query = rewrite_followup_query(
+                    question=user_input,
+                    chat_history=messages[:-1],
+                    model_id=model_id,
+                )
+                if debug and standalone_query != user_input:
+                    print(f"[Rewritten Query] {standalone_query}")
+
+                hits = retrieve_chunks(
+                    question=standalone_query,
+                    top_k=5,
+                    min_effective_date=min_effective_date,
+                    model_id=model_id,
+                )
             except RuntimeError as e:
+                messages.pop()
                 print(f"[Error: {e}]\n")
                 continue
 
             if debug:
                 print("=== Retrieved Chunks (--debug) ===")
                 for rank, h in enumerate(hits, start=1):
-                    preview = h["text"].replace("\n", " ")[:100]
-                    print(f"  {rank}. [{h['id']}] sim={h['similarity']:.4f} | {preview}...")
+                    eff = h["metadata"].get("effective_date", "?")
+                    preview = h["text"].replace("\n", " ")[:90]
+                    print(f"  {rank}. [{h['id']}] score={h['similarity']:.4f} (date={eff}) | {preview}...")
                 print("==================================")
 
             ctx = "\n\n---\n\n".join(f"[{h['id']}]\n{h['text']}" for h in hits)
-            turn_text = f"CONTEXT CHUNKS:\n{ctx}\n\n---\n\nQUESTION: {user_input}"
+            augmented_prompt = f"CONTEXT CHUNKS:\n{ctx}\n\n---\n\nQUESTION: {user_input}"
+            request_messages[-1] = {"role": "user", "content": [{"text": augmented_prompt}]}
             active_system = RAG_SYSTEM_PROMPT
         else:
-            turn_text = user_input
             active_system = None
-
-        messages.append({"role": "user", "content": [{"text": turn_text}]})
-        dropped = trim_history(messages)
-        if dropped:
-            print(f"[Window trimmed {dropped} oldest turn(s) to stay within token budget]")
 
         # Stream assistant response
         print("Desk: ", end="", flush=True)
         try:
             result = stream_chat(
-                messages=messages,
+                messages=request_messages,
                 model_id=model_id,
                 system_prompt=active_system,
             )
@@ -240,12 +263,14 @@ def main():
     ask_parser.add_argument("question", help="The question to ask")
     ask_parser.add_argument("--model", default=None, help="Override Bedrock model ID")
     ask_parser.add_argument("--temperature", type=float, default=None, help="Sampling temperature")
+    ask_parser.add_argument("--min-date", type=str, default=None, help="Filter policies by YYYY-MM-DD effective date")
     ask_parser.add_argument("--debug", action="store_true", help="Print retrieved chunks and similarity scores")
 
     # 'chat' subcommand (Challenge 2 + Challenge 4 --rag)
     chat_parser = subparsers.add_parser("chat", help="Start an interactive conversation with Desk")
     chat_parser.add_argument("--model", default=None, help="Override Bedrock model ID")
     chat_parser.add_argument("--rag", action="store_true", help="Ground responses in policies/ via Naive RAG")
+    chat_parser.add_argument("--min-date", type=str, default=None, help="Filter policies by YYYY-MM-DD effective date")
     chat_parser.add_argument("--debug", action="store_true", help="Print retrieved chunks in --rag chat mode")
 
     # 'extract' subcommand (Challenge 3)
@@ -279,6 +304,7 @@ def main():
                 question=args.question,
                 model_id=args.model,
                 temperature=args.temperature,
+                min_effective_date=getattr(args, "min_date", None),
             )
         except RuntimeError as e:
             print(f"Error: {e}", file=sys.stderr)
@@ -297,7 +323,7 @@ def main():
             f"Latency: {result['latency']:.2f}s | Est. Cost: ${result['cost']:.6f}]"
         )
     elif args.command == "chat":
-        run_chat(model_id=args.model, use_rag=args.rag, debug=args.debug)
+        run_chat(model_id=args.model, use_rag=args.rag, debug=args.debug, min_effective_date=getattr(args, "min_date", None))
     elif args.command == "extract":
         run_extract(
             input_path=args.input,
