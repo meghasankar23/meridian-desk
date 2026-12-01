@@ -18,3 +18,5 @@ workspace/
 data/customer_memory.json
 data/memory_audit.jsonl
 data/security_audit.jsonl
+data/sessions/
+data/harness_audit.jsonl

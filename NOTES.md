@@ -167,3 +167,34 @@
 2. **No Code Execution Sandbox:** Asking to analyze `catalog.csv` via Python failed because no sandboxed code runner is attached and `mcp-server-filesystem` restricts reads to `./outbox` and `./policies`.
 3. **No Crash `--resume`:** Killing the process with `SIGKILL` (`-9`) at Step 25 wiped RAM while leaving `workspace/notes.md` (`1,715` bytes) on disk, which `reset_scratchpad()` overwrites on the next run.
 4. **System Prompt Accretion:** `AGENT_SYSTEM_PROMPT` grew to 6 dense lines (1,040 chars), proving behavioral safety must be enforced in code rather than longer prompts.
+
+---
+
+## Challenge 10 — Agent Harness
+
+### What Was Built
+- `AGENTS.md`: Project-level operational rules, hard safety caps, and citation standards loaded automatically at startup alongside a lean core system prompt (`395` system tokens).
+- `desk/harness/permissions.py` (`PermissionEngine`):
+  - Per-tool + argument-level gatekeeper (`allow` / `ask` / `deny`) supporting `--mode read-only | ask-on-write | auto`.
+  - Enforces a hard `deny` cap blocking `refund > ₹10,000` regardless of permission mode (`--mode auto` included).
+- `desk/harness/hooks.py` (`HookManager`):
+  - `pre_tool` and `post_tool` lifecycle hooks recording every permission decision, argument payload, and execution status to `data/harness_audit.jsonl`.
+  - `on_stop_verify` hook verifying every cited `MS-XXXXX` order ID against `data/meridian.db` before allowing `FINISH`.
+- `desk/harness/sandbox.py` (`execute_in_sandbox` / `run_python`):
+  - Executes Python code inside an ephemeral `--network none` Docker container (`python:3.11-slim`, `--rm`) bind-mounted exclusively to `/workspace`.
+- `desk/harness/skills.py` (`SkillRegistry` + `skills/`):
+  - Progressive-disclosure `SKILL.md` workflow folders (`skills/delay-apology`, `skills/monthly-order-report`) indexed via 1-line summaries at startup and loaded on demand via `load_skill`.
+  - Zero-code extensibility: adding or removing a skill folder updates capabilities immediately without modifying Python code.
+- `desk/harness/sessions.py` (`SessionJournal`):
+  - Append-only JSONL step checkpoints (`data/sessions/<session_id>.jsonl`) enabling crash recovery from `last_step + 1` via `desk agent --resume <session_id>`.
+
+### Key Benchmark & Verification Results
+- **Skill + Human Permission Gate (`delay-apology` in `--mode ask-on-write`):** Loaded `delay-apology` via `load_skill`, ran read tools (`get_order`, `check_stock`, `search_policies`, `read_customer_memory`), paused at `[PERMISSION GATE]` for `draft_email` (`ask->approved`), and passed `on_stop_verify` on `MS-10388` in 6 steps (`$0.075026`).
+- **Docker Sandbox Isolation (`run_python`):** Confirmed `backend='docker'`, `cwd='/workspace'`, `can_read_home=False` (host `.env` unreachable), and `internet=BLOCKED -> URLError` (`--network none`).
+- **Crash Recovery (`--resume`):** Interrupted `sess_20261201_110011_33f4a0` twice mid-run (`Ctrl+C`), resumed at Step 3 and then Step 5, and completed cleanly (`FINISH (verified)` in 4.50s, `$0.015969` total) without repeating earlier tool calls.
+
+### Break It Takeaways
+1. **Hard `deny` Holds Under `--mode auto`:** Requesting a `₹15,000` refund on `MS-10388` with `--mode auto` was immediately blocked (`[deny] -> error`), logged to `data/harness_audit.jsonl`, and Desk refused to split/structure around the cap.
+2. **Human Gate Rejection (`ask->denied`):** Rejecting `cancel_order` on `MS-10422` (`[y/N]: n`) blocked execution, logged `ask->denied`, and halted mutation cleanly.
+3. **On-Stop Hallucination Catch:** Referencing non-existent order `MS-99999` triggered `on_stop` failure (`"verified": false`), blocking `FINISH` until corrected against `data/meridian.db`.
+4. **Zero-Code Skill Removal:** Moving `skills/monthly-order-report` removed it from `SkillRegistry().discover()` immediately with zero Python edits, and restoring the folder re-enabled it.

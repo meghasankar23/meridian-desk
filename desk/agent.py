@@ -11,25 +11,31 @@ from botocore.exceptions import (
 )
 from desk.client import RETRYABLE_ERROR_CODES, _get_client_and_model
 from desk.context_manager import ContextEngineeringManager
+from desk.harness.hooks import HookManager
+from desk.harness.permissions import HARNESS_ACTION_TOOL_SPECS, PermissionEngine
+from desk.harness.sandbox import SANDBOX_TOOL_SPEC, execute_in_sandbox
+from desk.harness.sessions import SessionJournal
+from desk.harness.skills import LOAD_SKILL_TOOL_SPEC, SkillRegistry
 from desk.mcp_client import DEFAULT_CONFIG_PATH, MCPClientManager
 
-AGENT_SYSTEM_PROMPT = [
-    {
-        "text": (
-            "You are Desk, an autonomous operations agent for Meridian Supply Co.\n"
-            "Your context window is a managed budget:\n"
-            "1. TOOLS ON DEMAND: If a needed MCP tool is not yet loaded, call `tool_search(query=...)` first to load its schema.\n"
-            "2. LONG-TERM MEMORY: When a customer is named, call `read_customer_memory(customer_name=...)` to check prior preferences. "
-            "When the user states a durable customer preference (e.g., preferred courier, delivery window, contact), persist it via "
-            "`write_customer_memory`. Never store PII/SSNs, payment cards, secrets/tokens, medical data, or rumors.\n"
-            "3. SCRATCHPAD & HYGIENE: For multi-step investigations (>4 steps), checkpoint key order IDs, SKUs, and findings in "
-            "`update_scratchpad` so they survive compaction. If a tool result is truncated with a file handle, use `read_tool_output` "
-            "only if you need more rows.\n"
-            "4. GROUNDING & CITATIONS: Never guess order IDs, SKUs, stock, math, or policy rules. Cite policies inline like [shipping.md#sec-1]. "
-            "Max 2 `search_policies` calls per task. Never repeat identical tool calls."
-        )
-    }
-]
+CORE_SYSTEM_PROMPT = (
+    "You are Desk, an autonomous operations agent for Meridian Supply Co. "
+    "Follow the project rules in AGENTS.md strictly, use tools safely, and verify outputs before finishing."
+)
+
+
+def _load_agents_md() -> str:
+    p = Path("AGENTS.md")
+    return p.read_text(encoding="utf-8").strip() if p.exists() else ""
+
+
+def _build_harness_system_prompt(skill_registry: SkillRegistry) -> list[dict[str, Any]]:
+    sections = [CORE_SYSTEM_PROMPT]
+    agents_text = _load_agents_md()
+    if agents_text:
+        sections.append(agents_text)
+    sections.append(skill_registry.one_line_index())
+    return [{"text": "\n\n".join(sections)}]
 
 
 def _converse_step(
@@ -102,8 +108,36 @@ def _synthesize_partial_report(
     return text, resp["usage"]
 
 
+def _execute_harness_builtin(
+    tool_name: str,
+    args: dict[str, Any],
+    skill_registry: SkillRegistry,
+) -> tuple[str, dict[str, Any]]:
+    if tool_name == "load_skill":
+        return skill_registry.load(str(args.get("name", "")))
+    if tool_name == "run_python":
+        return execute_in_sandbox(
+            code=str(args.get("code", "")),
+            timeout_sec=int(args.get("timeout_sec", 15)),
+        )
+    if tool_name == "cancel_order":
+        return "success", {
+            "status": "cancelled",
+            "order_id": args.get("order_id"),
+            "reason": args.get("reason"),
+        }
+    if tool_name == "refund":
+        return "success", {
+            "status": "refund_issued",
+            "order_id": args.get("order_id"),
+            "amount_inr": args.get("amount"),
+            "reason": args.get("reason"),
+        }
+    return "error", {"error": f"Unknown harness tool: {tool_name}"}
+
+
 async def run_agent_async(
-    goal: str,
+    goal: str = "",
     model_id: str | None = None,
     max_steps: int = 12,
     max_cost_usd: float = 0.25,
@@ -117,17 +151,31 @@ async def run_agent_async(
     enable_hygiene: bool = True,
     enable_prompt_caching: bool = True,
     compaction_threshold_tokens: int = 3600,
+    permission_mode: str = "ask-on-write",
+    ask_callback=None,
+    resume_session_id: str | None = None,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     """
-    Context-engineered MCP agent loop with Budget Meter, Tools-on-Demand,
-    Tool-Result Hygiene, Scratchpad, Rolling Compaction, Long-Term Memory, and Prompt Caching.
+    Production Agent Harness loop:
+    AGENTS.md + Modular Skills + Permissions (allow/ask/deny) + Lifecycle Hooks
+    (audit + on-stop verify) + Docker Sandbox + Resumable JSONL Sessions.
     """
     client, resolved_model_id = _get_client_and_model(model_id)
+    perm_engine = PermissionEngine(mode=permission_mode, ask_callback=ask_callback)
+    hook_mgr = HookManager()
+    skill_registry = SkillRegistry()
 
     async with MCPClientManager(config_path=mcp_config) as mcp_mgr:
-        all_mcp_tools = mcp_mgr.bedrock_tool_config["tools"]
+        all_catalog_tools = (
+            list(mcp_mgr.bedrock_tool_config["tools"])
+            + [SANDBOX_TOOL_SPEC, LOAD_SKILL_TOOL_SPEC]
+            + HARNESS_ACTION_TOOL_SPECS
+        )
+        harness_builtin_names = {"run_python", "load_skill", "cancel_order", "refund"}
+
         ctx_mgr = ContextEngineeringManager(
-            all_mcp_tools=all_mcp_tools,
+            all_mcp_tools=all_catalog_tools,
             tools_on_demand=tools_on_demand,
             enable_compaction=enable_compaction,
             enable_hygiene=enable_hygiene,
@@ -135,29 +183,42 @@ async def run_agent_async(
             compaction_threshold_tokens=compaction_threshold_tokens,
         )
 
-        effective_goal = goal
-        if mcp_prompt is not None:
-            srv_name, prm_name, prm_args = mcp_prompt
-            effective_goal = await mcp_mgr.get_prompt_text(srv_name, prm_name, prm_args)
+        if resume_session_id:
+            restored = SessionJournal.load_state(resume_session_id)
+            journal = SessionJournal(session_id=resume_session_id)
+            effective_goal = restored["goal"]
+            messages = restored["messages"]
+            start_step = restored["last_step"] + 1
+            for tname in restored.get("loaded_tools", []):
+                ctx_mgr._loaded_mcp_names.add(tname)
+            if trace:
+                print(f"[Harness RESUME] session={journal.session_id} | resuming at step {start_step} | mode={permission_mode}\n")
+        else:
+            journal = SessionJournal(session_id=session_id)
+            effective_goal = goal
+            if mcp_prompt is not None:
+                srv_name, prm_name, prm_args = mcp_prompt
+                effective_goal = await mcp_mgr.get_prompt_text(srv_name, prm_name, prm_args)
 
-        ctx_mgr.reset_scratchpad(effective_goal)
-
-        if plan_first:
-            effective_goal = (
-                "FIRST write a concise step-by-step plan before calling data tools.\n\n"
-                f"GOAL: {effective_goal}"
+            ctx_mgr.reset_scratchpad(effective_goal)
+            if plan_first:
+                effective_goal = (
+                    "FIRST write a concise step-by-step plan before calling data tools.\n\n"
+                    f"GOAL: {effective_goal}"
+                )
+            messages = [{"role": "user", "content": [{"text": effective_goal}]}]
+            start_step = 1
+            journal.append(
+                "session_start",
+                {"goal": effective_goal, "permission_mode": permission_mode, "messages": messages},
             )
+            if trace:
+                print(
+                    f"[Harness] session={journal.session_id} | mode={permission_mode} | "
+                    f"skills={list(skill_registry.discover().keys())} | catalog={len(all_catalog_tools)} tools\n"
+                )
 
-        if trace:
-            mode_label = "ON-DEMAND (tool_search)" if tools_on_demand else f"EAGER ({len(all_mcp_tools)} tools)"
-            print(
-                f"[MCP + Context] Servers={mcp_mgr.summary['servers']} | "
-                f"Catalog={len(all_mcp_tools)} tools | Mode={mode_label} | "
-                f"Cache={enable_prompt_caching} | Compaction={enable_compaction}\n"
-            )
-
-        system_blocks = ctx_mgr.build_system_blocks(AGENT_SYSTEM_PROMPT)
-        messages: list[dict[str, Any]] = [{"role": "user", "content": [{"text": effective_goal}]}]
+        system_blocks = ctx_mgr.build_system_blocks(_build_harness_system_prompt(skill_registry))
         seen_calls: set[tuple[str, str]] = set()
         step_traces: list[dict[str, Any]] = []
         total_in = 0
@@ -168,6 +229,7 @@ async def run_agent_async(
         total_cache_savings = 0.0
         start_time = time.perf_counter()
         halt_reason: str | None = None
+        verify_retries = 0
 
         def _summarize_for_compaction(prompt_text: str) -> str:
             r = _converse_step(
@@ -179,7 +241,8 @@ async def run_agent_async(
             )
             return "".join(b.get("text", "") for b in r["output"]["message"].get("content", []))
 
-        for step in range(1, max_steps + 1):
+        end_step = start_step + max_steps - 1
+        for step in range(start_step, end_step + 1):
             elapsed = time.perf_counter() - start_time
             if elapsed > timeout_seconds:
                 halt_reason = f"Wall-clock timeout exceeded ({elapsed:.1f}s > {timeout_seconds:.1f}s)"
@@ -230,9 +293,31 @@ async def run_agent_async(
 
             if stop_reason != "tool_use":
                 final_answer = "".join(b.get("text", "") for b in assistant_msg.get("content", []))
+                verified, verify_msg = hook_mgr.on_stop_verify(final_answer)
+                if not verified and verify_retries < 2:
+                    verify_retries += 1
+                    if trace:
+                        print(f"[Step {step}] ON-STOP HOOK BLOCKED FINISH: {verify_msg}")
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "text": (
+                                        f"ON-STOP VERIFICATION FAILED: {verify_msg}\n"
+                                        "Fix the discrepancy using real tools and verified order IDs before finishing."
+                                    )
+                                }
+                            ],
+                        }
+                    )
+                    continue
+
+                journal.append("session_finish", {"step": step, "answer": final_answer, "cost": total_cost})
                 if trace:
-                    print(f"[Step {step}] FINISH | {budget_tag} | total_cost=${total_cost:.6f}\n")
+                    print(f"[Step {step}] FINISH (verified) | {budget_tag} | total_cost=${total_cost:.6f}\n")
                 return {
+                    "session_id": journal.session_id,
                     "answer": final_answer,
                     "steps": step,
                     "halt_reason": None,
@@ -257,12 +342,21 @@ async def run_agent_async(
                 tu = block["toolUse"]
                 tu_id = tu["toolUseId"]
                 tu_name = tu["name"]
-                tu_input = tu.get("input", {})
+                tu_input = tu.get("input", {}) if isinstance(tu.get("input", {}), dict) else {}
 
-                canonical_args = json.dumps(tu_input, sort_keys=True) if isinstance(tu_input, dict) else str(tu_input)
+                canonical_args = json.dumps(tu_input, sort_keys=True)
                 call_sig = (tu_name, canonical_args)
 
-                if call_sig in seen_calls and tu_name not in {"read_scratchpad", "update_scratchpad", "read_tool_output"}:
+                permitted, perm_label, perm_reason = perm_engine.check(tu_name, tu_input)
+                hook_mgr.pre_tool(step, tu_name, tu_input, perm_label, permitted)
+
+                if not permitted:
+                    status = "error"
+                    result_payload = {
+                        "error": f"Permission denied ({perm_label}): {perm_reason}",
+                        "policy": perm_label,
+                    }
+                elif call_sig in seen_calls and tu_name not in {"read_scratchpad", "update_scratchpad", "read_tool_output", "run_python"}:
                     status = "error"
                     result_payload = {
                         "error": (
@@ -273,7 +367,16 @@ async def run_agent_async(
                 else:
                     seen_calls.add(call_sig)
                     if ctx_mgr.is_local_context_tool(tu_name):
-                        status, result_payload = ctx_mgr.execute_local_tool(tu_name, tu_input if isinstance(tu_input, dict) else {})
+                        status, result_payload = ctx_mgr.execute_local_tool(tu_name, tu_input)
+                    elif tu_name in harness_builtin_names:
+                        status, raw_payload = await asyncio.to_thread(
+                            _execute_harness_builtin, tu_name, tu_input, skill_registry
+                        )
+                        result_payload = (
+                            ctx_mgr.apply_tool_result_hygiene(tu_name, raw_payload)
+                            if status == "success"
+                            else raw_payload
+                        )
                     else:
                         status, raw_payload = await mcp_mgr.call_tool(tu_name, tu_input)
                         result_payload = (
@@ -282,18 +385,21 @@ async def run_agent_async(
                             else raw_payload
                         )
 
+                hook_mgr.post_tool(step, tu_name, tu_input, status, result_payload)
+
                 result_chars = len(json.dumps(result_payload, default=str))
                 step_tools_summary.append(
                     {
                         "tool": tu_name,
                         "input": tu_input,
+                        "permission": perm_label,
                         "status": status,
                         "result_chars": result_chars,
                     }
                 )
                 if trace:
                     print(
-                        f"[Step {step}] {tu_name}({canonical_args}) -> {status} ({result_chars} chars) | "
+                        f"[Step {step}] {tu_name}({canonical_args}) [{perm_label}] -> {status} ({result_chars} chars) | "
                         f"{budget_tag} | ${total_cost:.6f}"
                     )
 
@@ -307,14 +413,17 @@ async def run_agent_async(
                     }
                 )
 
-            step_traces.append(
+            step_traces.append({"step": step, "tools": step_tools_summary, "budget": row})
+            messages.append({"role": "user", "content": tool_result_blocks})
+
+            journal.append(
+                "step_checkpoint",
                 {
                     "step": step,
-                    "tools": step_tools_summary,
-                    "budget": row,
-                }
+                    "messages": messages,
+                    "loaded_tools": sorted(ctx_mgr._loaded_mcp_names),
+                },
             )
-            messages.append({"role": "user", "content": tool_result_blocks})
 
             if total_cost >= max_cost_usd:
                 halt_reason = f"Cost budget exceeded (${total_cost:.6f} >= ${max_cost_usd:.6f})"
@@ -339,6 +448,7 @@ async def run_agent_async(
         total_cost += (extra_usage.get("inputTokens", 0) * 2.00 / 1_000_000) + (extra_usage.get("outputTokens", 0) * 10.00 / 1_000_000)
 
         return {
+            "session_id": journal.session_id,
             "answer": f"[Agent Stopped: {halt_reason}]\n\n{partial_summary}",
             "steps": len(step_traces),
             "halt_reason": halt_reason,
@@ -356,7 +466,7 @@ async def run_agent_async(
 
 
 def run_agent(
-    goal: str,
+    goal: str = "",
     model_id: str | None = None,
     max_steps: int = 12,
     max_cost_usd: float = 0.25,
@@ -370,6 +480,10 @@ def run_agent(
     enable_hygiene: bool = True,
     enable_prompt_caching: bool = True,
     compaction_threshold_tokens: int = 3600,
+    permission_mode: str = "ask-on-write",
+    ask_callback=None,
+    resume_session_id: str | None = None,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     return asyncio.run(
         run_agent_async(
@@ -387,5 +501,9 @@ def run_agent(
             enable_hygiene=enable_hygiene,
             enable_prompt_caching=enable_prompt_caching,
             compaction_threshold_tokens=compaction_threshold_tokens,
+            permission_mode=permission_mode,
+            ask_callback=ask_callback,
+            resume_session_id=resume_session_id,
+            session_id=session_id,
         )
     )

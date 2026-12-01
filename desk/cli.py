@@ -283,13 +283,15 @@ def main():
 
     # 'agent' subcommand (Challenge 7)
     agent_parser = subparsers.add_parser("agent", help="Run the multi-step autonomous agent loop")
-    agent_parser.add_argument("goal", help="Task or goal for the agent")
+    agent_parser.add_argument("goal", nargs="?", default="", help="Task or goal for the agent")
     agent_parser.add_argument("--model", default=None, help="Override Bedrock model ID")
-    agent_parser.add_argument("--max-steps", type=int, default=8, help="Max tool-use steps (default: 8)")
-    agent_parser.add_argument("--max-cost", type=float, default=0.10, help="Max USD spend budget (default: 0.05)")
-    agent_parser.add_argument("--timeout", type=float, default=45.0, help="Wall-clock timeout in seconds (default: 45)")
+    agent_parser.add_argument("--max-steps", type=int, default=12, help="Max tool-use steps (default: 12)")
+    agent_parser.add_argument("--max-cost", type=float, default=0.25, help="Max USD spend budget (default: 0.25)")
+    agent_parser.add_argument("--timeout", type=float, default=90.0, help="Wall-clock timeout in seconds (default: 90)")
     agent_parser.add_argument("--no-trace", action="store_true", help="Hide step-by-step trace")
     agent_parser.add_argument("--plan", action="store_true", help="Require todo-list planning first")
+    agent_parser.add_argument("--mode", choices=["read-only", "ask-on-write", "auto"], default="ask-on-write", help="Permission mode")
+    agent_parser.add_argument("--resume", default=None, help="Resume an interrupted session by session_id")
 
     # 'extract' subcommand (Challenge 3)
     extract_parser = subparsers.add_parser("extract", help="Batch-extract structured order JSON from emails")
@@ -368,6 +370,8 @@ def main():
                 timeout_seconds=args.timeout,
                 trace=not args.no_trace,
                 plan_first=args.plan,
+                permission_mode=args.mode,
+                resume_session_id=args.resume,
             )
         except RuntimeError as e:
             print(f"Error: {e}", file=sys.stderr)
