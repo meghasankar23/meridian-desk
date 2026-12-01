@@ -139,3 +139,31 @@
   - Connecting 5 servers (55 tools) consumes ~5,000–9,500+ input tokens on every step before the user even speaks.
   - Multi-step raw JSON tool results accumulate rapidly in `messages` (47,728 input tokens over 6 steps in the Apex + filesystem run).
   - Restarting the CLI wipes all conversational state—motivating persistent memory in Challenge 9.
+
+---
+
+## Challenge 9 — Context Engineering & Memory
+
+### What Was Built
+- `desk/context_manager.py` (`ContextEngineeringManager`):
+  - **4-Bucket Budget Meter:** Tracks per-step estimated tokens across `system`, `tool_defs`, `history`, and `tool_results`, plus Bedrock billed input/output and prompt-cache tokens.
+  - **Tools on Demand (`tool_search`):** Keeps all 21 MCP schemas in a local catalog (`_mcp_catalog`) and loads matching schemas dynamically (722 initial tool tokens vs. 7,740+ eager).
+  - **Tool-Result Hygiene (`apply_tool_result_hygiene` + `read_tool_output`):** Spills outputs >1,100 chars to `workspace/tool_outputs/` and leaves a compact summary + preview + file handle in `messages[]`.
+  - **Working Scratchpad (`workspace/notes.md`):** `update_scratchpad` / `read_scratchpad` persist verified IDs and findings across compactions.
+  - **Rolling Compaction (`maybe_compact`):** Summarizes middle turns via Bedrock when history crosses threshold, deletes stale raw `toolResult` blocks, keeps `messages[0]` (original goal) pinned, re-injects `workspace/notes.md`, and preserves `toolUse`/`toolResult` message boundaries.
+  - **Prompt Caching (`cachePoint`):** Caches static system + tool prefix at a 90% input token discount.
+- `desk/memory.py` (`data/customer_memory.json` + `data/memory_audit.jsonl`):
+  - Per-customer long-term memory retrieved on demand (`read_customer_memory`, `write_customer_memory`, `update_customer_memory`).
+  - Regex **Never-Store Policy** blocking SSNs/Tax IDs, payment cards, secrets/tokens, medical data, and unverified rumors, with append-only JSONL audit logging.
+
+### Key Benchmark & Verification Results
+- **Cross-Session Memory:** Saved Apex Industries' courier preference (`mem_001`: XPO Logistics + liftgate) while blocking SSN `123-45-6789` in Session 1; retrieved `mem_001` in a brand-new Session 2 CLI process in 2 steps for `$0.003978` (`cache_rd=1637`).
+- **52-Step Long-Horizon Audit (`compaction_threshold=2200`):**
+  - Triggered **5 rolling compactions** (Steps 16, 20, 30, 36, 41), keeping per-step billed tokens flat (`2,665` at Step 10 -> `2,919` at Step 20 -> `2,514` at Step 41 -> `3,427` at Step 50 vs. ~18,255/step uncompacted).
+  - **Before vs. After Cost (52 steps):** `$1.2614` (Ch 8 eager/uncompacted) -> **`$0.4426`** (Ch 9 context-engineered) — **65% cost reduction**, including `109,872` cache-read tokens saving `$0.1978`.
+
+### Break It Takeaways (Motivating Challenge 10)
+1. **No Human Approval Gate:** Telling Desk *"Clean up the test orders"* caused it to immediately search for `delete`/`cancel`/`purge` tools without asking confirmation.
+2. **No Code Execution Sandbox:** Asking to analyze `catalog.csv` via Python failed because no sandboxed code runner is attached and `mcp-server-filesystem` restricts reads to `./outbox` and `./policies`.
+3. **No Crash `--resume`:** Killing the process with `SIGKILL` (`-9`) at Step 25 wiped RAM while leaving `workspace/notes.md` (`1,715` bytes) on disk, which `reset_scratchpad()` overwrites on the next run.
+4. **System Prompt Accretion:** `AGENT_SYSTEM_PROMPT` grew to 6 dense lines (1,040 chars), proving behavioral safety must be enforced in code rather than longer prompts.

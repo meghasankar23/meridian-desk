@@ -10,21 +10,23 @@ from botocore.exceptions import (
     ReadTimeoutError,
 )
 from desk.client import RETRYABLE_ERROR_CODES, _get_client_and_model
+from desk.context_manager import ContextEngineeringManager
 from desk.mcp_client import DEFAULT_CONFIG_PATH, MCPClientManager
 
 AGENT_SYSTEM_PROMPT = [
     {
         "text": (
             "You are Desk, an autonomous operations agent for Meridian Supply Co.\n"
-            "All of your capabilities are dynamically discovered from connected MCP servers.\n\n"
-            "OPERATING RULES:\n"
-            "1. Break multi-step requests into logical tool calls. Inspect each tool result before deciding the next step.\n"
-            "2. Never guess order IDs, SKUs, stock quantities, math results, file contents, or policy clauses—always verify via MCP tools.\n"
-            "3. Agentic RAG: When searching policies with `search_policies`, examine the returned chunks. If needed, refine "
-            "your query at most once (max 2 policy searches total), then proceed using the closest applicable shipping/order policy clause.\n"
-            "4. Always include inline policy citations like [shipping.md#sec-1] when referencing policy rules.\n"
-            "5. Never repeat the exact same tool call with identical arguments.\n"
-            "6. When asked to draft an email, save it using `draft_email` AND summarize what you saved in your final response."
+            "Your context window is a managed budget:\n"
+            "1. TOOLS ON DEMAND: If a needed MCP tool is not yet loaded, call `tool_search(query=...)` first to load its schema.\n"
+            "2. LONG-TERM MEMORY: When a customer is named, call `read_customer_memory(customer_name=...)` to check prior preferences. "
+            "When the user states a durable customer preference (e.g., preferred courier, delivery window, contact), persist it via "
+            "`write_customer_memory`. Never store PII/SSNs, payment cards, secrets/tokens, medical data, or rumors.\n"
+            "3. SCRATCHPAD & HYGIENE: For multi-step investigations (>4 steps), checkpoint key order IDs, SKUs, and findings in "
+            "`update_scratchpad` so they survive compaction. If a tool result is truncated with a file handle, use `read_tool_output` "
+            "only if you need more rows.\n"
+            "4. GROUNDING & CITATIONS: Never guess order IDs, SKUs, stock, math, or policy rules. Cite policies inline like [shipping.md#sec-1]. "
+            "Max 2 `search_policies` calls per task. Never repeat identical tool calls."
         )
     }
 ]
@@ -33,16 +35,18 @@ AGENT_SYSTEM_PROMPT = [
 def _converse_step(
     client,
     model_id: str,
+    system_blocks: list[dict[str, Any]],
     messages: list[dict[str, Any]],
-    tool_config: dict[str, Any],
+    tool_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     kwargs: dict[str, Any] = {
         "modelId": model_id,
-        "system": AGENT_SYSTEM_PROMPT,
+        "system": system_blocks,
         "messages": messages,
-        "toolConfig": tool_config,
         "inferenceConfig": {"maxTokens": 1536},
     }
+    if tool_config and tool_config.get("tools"):
+        kwargs["toolConfig"] = tool_config
 
     for attempt in range(3):
         try:
@@ -64,11 +68,11 @@ def _converse_step(
 def _synthesize_partial_report(
     client,
     model_id: str,
+    system_blocks: list[dict[str, Any]],
     messages: list[dict[str, Any]],
     tool_config: dict[str, Any],
     stop_reason_note: str,
-) -> tuple[str, int, int]:
-    """Ask the model to summarize whatever progress it made before hitting a stop condition."""
+) -> tuple[str, dict[str, Any]]:
     wrap_messages = list(messages)
     if wrap_messages and wrap_messages[-1]["role"] == "assistant":
         wrap_messages.pop()
@@ -87,58 +91,93 @@ def _synthesize_partial_report(
             ],
         }
     )
-    resp = _converse_step(client=client, model_id=model_id, messages=wrap_messages, tool_config=tool_config)
-    usage = resp["usage"]
+    resp = _converse_step(
+        client=client,
+        model_id=model_id,
+        system_blocks=system_blocks,
+        messages=wrap_messages,
+        tool_config=tool_config,
+    )
     text = "".join(b.get("text", "") for b in resp["output"]["message"].get("content", []))
-    return text, usage["inputTokens"], usage["outputTokens"]
+    return text, resp["usage"]
 
 
 async def run_agent_async(
     goal: str,
     model_id: str | None = None,
-    max_steps: int = 8,
-    max_cost_usd: float = 0.10,
-    timeout_seconds: float = 45.0,
+    max_steps: int = 12,
+    max_cost_usd: float = 0.25,
+    timeout_seconds: float = 90.0,
     trace: bool = True,
     plan_first: bool = False,
     mcp_config: Path = DEFAULT_CONFIG_PATH,
     mcp_prompt: tuple[str, str, dict[str, str]] | None = None,
+    tools_on_demand: bool = True,
+    enable_compaction: bool = True,
+    enable_hygiene: bool = True,
+    enable_prompt_caching: bool = True,
+    compaction_threshold_tokens: int = 3600,
 ) -> dict[str, Any]:
     """
-    Pure MCP-client multi-step agent loop with zero hard-coded business tools.
-    Discovers tools dynamically from `mcp_servers.json` and routes calls over MCP.
+    Context-engineered MCP agent loop with Budget Meter, Tools-on-Demand,
+    Tool-Result Hygiene, Scratchpad, Rolling Compaction, Long-Term Memory, and Prompt Caching.
     """
     client, resolved_model_id = _get_client_and_model(model_id)
 
     async with MCPClientManager(config_path=mcp_config) as mcp_mgr:
-        tool_config = mcp_mgr.bedrock_tool_config
-        if trace:
-            info = mcp_mgr.summary
-            print(
-                f"[MCP] Connected servers={info['servers']} | "
-                f"discovered {info['tool_count']} tools: {info['tools']}\n"
-            )
+        all_mcp_tools = mcp_mgr.bedrock_tool_config["tools"]
+        ctx_mgr = ContextEngineeringManager(
+            all_mcp_tools=all_mcp_tools,
+            tools_on_demand=tools_on_demand,
+            enable_compaction=enable_compaction,
+            enable_hygiene=enable_hygiene,
+            enable_prompt_caching=enable_prompt_caching,
+            compaction_threshold_tokens=compaction_threshold_tokens,
+        )
 
         effective_goal = goal
         if mcp_prompt is not None:
             srv_name, prm_name, prm_args = mcp_prompt
             effective_goal = await mcp_mgr.get_prompt_text(srv_name, prm_name, prm_args)
-            if trace:
-                print(f"[MCP Prompt] Loaded '{prm_name}' from '{srv_name}': {effective_goal}\n")
+
+        ctx_mgr.reset_scratchpad(effective_goal)
 
         if plan_first:
             effective_goal = (
-                "FIRST write a concise step-by-step plan in your reasoning before calling data tools.\n\n"
+                "FIRST write a concise step-by-step plan before calling data tools.\n\n"
                 f"GOAL: {effective_goal}"
             )
 
+        if trace:
+            mode_label = "ON-DEMAND (tool_search)" if tools_on_demand else f"EAGER ({len(all_mcp_tools)} tools)"
+            print(
+                f"[MCP + Context] Servers={mcp_mgr.summary['servers']} | "
+                f"Catalog={len(all_mcp_tools)} tools | Mode={mode_label} | "
+                f"Cache={enable_prompt_caching} | Compaction={enable_compaction}\n"
+            )
+
+        system_blocks = ctx_mgr.build_system_blocks(AGENT_SYSTEM_PROMPT)
         messages: list[dict[str, Any]] = [{"role": "user", "content": [{"text": effective_goal}]}]
         seen_calls: set[tuple[str, str]] = set()
         step_traces: list[dict[str, Any]] = []
         total_in = 0
         total_out = 0
+        total_cache_read = 0
+        total_cache_write = 0
+        total_cost = 0.0
+        total_cache_savings = 0.0
         start_time = time.perf_counter()
         halt_reason: str | None = None
+
+        def _summarize_for_compaction(prompt_text: str) -> str:
+            r = _converse_step(
+                client=client,
+                model_id=resolved_model_id,
+                system_blocks=[{"text": "You are a precise working-memory compactor. Preserve all IDs, facts, and instructions."}],
+                messages=[{"role": "user", "content": [{"text": prompt_text}]}],
+                tool_config=None,
+            )
+            return "".join(b.get("text", "") for b in r["output"]["message"].get("content", []))
 
         for step in range(1, max_steps + 1):
             elapsed = time.perf_counter() - start_time
@@ -146,24 +185,44 @@ async def run_agent_async(
                 halt_reason = f"Wall-clock timeout exceeded ({elapsed:.1f}s > {timeout_seconds:.1f}s)"
                 break
 
-            current_cost = (total_in * 2.00 / 1_000_000) + (total_out * 10.00 / 1_000_000)
-            if current_cost >= max_cost_usd:
-                halt_reason = f"Cost budget exceeded (${current_cost:.6f} >= ${max_cost_usd:.6f})"
+            if total_cost >= max_cost_usd:
+                halt_reason = f"Cost budget exceeded (${total_cost:.6f} >= ${max_cost_usd:.6f})"
                 break
+
+            messages, did_compact = await asyncio.to_thread(
+                ctx_mgr.maybe_compact,
+                messages,
+                effective_goal,
+                _summarize_for_compaction,
+            )
+
+            tool_config = ctx_mgr.build_tool_config()
+            breakdown = ctx_mgr.measure_breakdown(system_blocks, tool_config, messages)
 
             resp = await asyncio.to_thread(
                 _converse_step,
                 client,
                 resolved_model_id,
+                system_blocks,
                 messages,
                 tool_config,
             )
-            step_in = resp["usage"]["inputTokens"]
-            step_out = resp["usage"]["outputTokens"]
-            total_in += step_in
-            total_out += step_out
-            step_cost = (step_in * 2.00 / 1_000_000) + (step_out * 10.00 / 1_000_000)
-            cum_cost = (total_in * 2.00 / 1_000_000) + (total_out * 10.00 / 1_000_000)
+            usage = resp["usage"]
+            row = ctx_mgr.record_step(step=step, breakdown=breakdown, usage=usage, compacted=did_compact)
+
+            total_in += row["actual_input_tokens"]
+            total_out += row["output_tokens"]
+            total_cache_read += row["cache_read_tokens"]
+            total_cache_write += row["cache_write_tokens"]
+            total_cost += row["step_cost_usd"]
+            total_cache_savings += row["cache_savings_usd"]
+
+            budget_tag = (
+                f"budget[sys={row['system_tokens']} tools={row['tool_def_tokens']} "
+                f"hist={row['history_tokens']} res={row['tool_result_tokens']}] "
+                f"actual_in={row['actual_input_tokens']} cache_rd={row['cache_read_tokens']}"
+                + (" [COMPACTED]" if did_compact else "")
+            )
 
             stop_reason = resp.get("stopReason")
             assistant_msg = resp["output"]["message"]
@@ -172,19 +231,21 @@ async def run_agent_async(
             if stop_reason != "tool_use":
                 final_answer = "".join(b.get("text", "") for b in assistant_msg.get("content", []))
                 if trace:
-                    print(
-                        f"[Step {step}] FINISH (end_turn) | "
-                        f"tokens={step_in} in / {step_out} out | total_cost=${cum_cost:.6f}\n"
-                    )
+                    print(f"[Step {step}] FINISH | {budget_tag} | total_cost=${total_cost:.6f}\n")
                 return {
                     "answer": final_answer,
                     "steps": step,
                     "halt_reason": None,
                     "trace": step_traces,
+                    "budget_metrics": ctx_mgr.step_metrics,
+                    "compactions": ctx_mgr.compaction_count,
                     "input_tokens": total_in,
+                    "cache_read_tokens": total_cache_read,
+                    "cache_write_tokens": total_cache_write,
                     "output_tokens": total_out,
                     "latency": time.perf_counter() - start_time,
-                    "cost": cum_cost,
+                    "cost": total_cost,
+                    "cache_savings": total_cache_savings,
                 }
 
             tool_result_blocks: list[dict[str, Any]] = []
@@ -201,19 +262,27 @@ async def run_agent_async(
                 canonical_args = json.dumps(tu_input, sort_keys=True) if isinstance(tu_input, dict) else str(tu_input)
                 call_sig = (tu_name, canonical_args)
 
-                if call_sig in seen_calls:
+                if call_sig in seen_calls and tu_name not in {"read_scratchpad", "update_scratchpad", "read_tool_output"}:
                     status = "error"
                     result_payload = {
                         "error": (
                             f"Duplicate tool call blocked: '{tu_name}' was already called with identical arguments "
-                            f"{canonical_args}. Use the earlier result or choose a different tool/query."
+                            f"{canonical_args}. Use the earlier result or scratchpad."
                         )
                     }
                 else:
                     seen_calls.add(call_sig)
-                    status, result_payload = await mcp_mgr.call_tool(tu_name, tu_input)
+                    if ctx_mgr.is_local_context_tool(tu_name):
+                        status, result_payload = ctx_mgr.execute_local_tool(tu_name, tu_input if isinstance(tu_input, dict) else {})
+                    else:
+                        status, raw_payload = await mcp_mgr.call_tool(tu_name, tu_input)
+                        result_payload = (
+                            ctx_mgr.apply_tool_result_hygiene(tu_name, raw_payload)
+                            if status == "success"
+                            else raw_payload
+                        )
 
-                result_chars = len(json.dumps(result_payload))
+                result_chars = len(json.dumps(result_payload, default=str))
                 step_tools_summary.append(
                     {
                         "tool": tu_name,
@@ -224,8 +293,8 @@ async def run_agent_async(
                 )
                 if trace:
                     print(
-                        f"[Step {step}] {tu_name}({canonical_args}) -> {status} "
-                        f"({result_chars} chars) | step_tokens={step_in} in / {step_out} out (${cum_cost:.6f} total)"
+                        f"[Step {step}] {tu_name}({canonical_args}) -> {status} ({result_chars} chars) | "
+                        f"{budget_tag} | ${total_cost:.6f}"
                     )
 
                 tool_result_blocks.append(
@@ -242,15 +311,13 @@ async def run_agent_async(
                 {
                     "step": step,
                     "tools": step_tools_summary,
-                    "input_tokens": step_in,
-                    "output_tokens": step_out,
-                    "step_cost": round(step_cost, 6),
+                    "budget": row,
                 }
             )
             messages.append({"role": "user", "content": tool_result_blocks})
 
-            if cum_cost >= max_cost_usd:
-                halt_reason = f"Cost budget exceeded (${cum_cost:.6f} >= ${max_cost_usd:.6f})"
+            if total_cost >= max_cost_usd:
+                halt_reason = f"Cost budget exceeded (${total_cost:.6f} >= ${max_cost_usd:.6f})"
                 break
         else:
             halt_reason = f"Max steps reached ({max_steps} steps)"
@@ -258,40 +325,51 @@ async def run_agent_async(
         if trace:
             print(f"[HALTED] {halt_reason}\n")
 
-        partial_summary, extra_in, extra_out = await asyncio.to_thread(
+        partial_summary, extra_usage = await asyncio.to_thread(
             _synthesize_partial_report,
             client,
             resolved_model_id,
+            system_blocks,
             messages,
-            tool_config,
+            ctx_mgr.build_tool_config(),
             halt_reason or "Stopped early",
         )
-        total_in += extra_in
-        total_out += extra_out
-        final_cost = (total_in * 2.00 / 1_000_000) + (total_out * 10.00 / 1_000_000)
+        total_in += extra_usage.get("inputTokens", 0)
+        total_out += extra_usage.get("outputTokens", 0)
+        total_cost += (extra_usage.get("inputTokens", 0) * 2.00 / 1_000_000) + (extra_usage.get("outputTokens", 0) * 10.00 / 1_000_000)
 
         return {
             "answer": f"[Agent Stopped: {halt_reason}]\n\n{partial_summary}",
             "steps": len(step_traces),
             "halt_reason": halt_reason,
             "trace": step_traces,
+            "budget_metrics": ctx_mgr.step_metrics,
+            "compactions": ctx_mgr.compaction_count,
             "input_tokens": total_in,
+            "cache_read_tokens": total_cache_read,
+            "cache_write_tokens": total_cache_write,
             "output_tokens": total_out,
             "latency": time.perf_counter() - start_time,
-            "cost": final_cost,
+            "cost": total_cost,
+            "cache_savings": total_cache_savings,
         }
 
 
 def run_agent(
     goal: str,
     model_id: str | None = None,
-    max_steps: int = 8,
-    max_cost_usd: float = 0.10,
-    timeout_seconds: float = 45.0,
+    max_steps: int = 12,
+    max_cost_usd: float = 0.25,
+    timeout_seconds: float = 90.0,
     trace: bool = True,
     plan_first: bool = False,
     mcp_config: Path = DEFAULT_CONFIG_PATH,
     mcp_prompt: tuple[str, str, dict[str, str]] | None = None,
+    tools_on_demand: bool = True,
+    enable_compaction: bool = True,
+    enable_hygiene: bool = True,
+    enable_prompt_caching: bool = True,
+    compaction_threshold_tokens: int = 3600,
 ) -> dict[str, Any]:
     return asyncio.run(
         run_agent_async(
@@ -304,5 +382,10 @@ def run_agent(
             plan_first=plan_first,
             mcp_config=mcp_config,
             mcp_prompt=mcp_prompt,
+            tools_on_demand=tools_on_demand,
+            enable_compaction=enable_compaction,
+            enable_hygiene=enable_hygiene,
+            enable_prompt_caching=enable_prompt_caching,
+            compaction_threshold_tokens=compaction_threshold_tokens,
         )
     )
