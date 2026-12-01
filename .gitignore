@@ -12,3 +12,9 @@ needs_review.jsonl
 data/*.db
 logs/
 outbox/
+
+# Challenge 9 & 10 runtime workspace, memory, and audit logs
+workspace/
+data/customer_memory.json
+data/memory_audit.jsonl
+data/security_audit.jsonl
