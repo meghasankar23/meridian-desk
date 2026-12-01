@@ -192,9 +192,11 @@
 - **Skill + Human Permission Gate (`delay-apology` in `--mode ask-on-write`):** Loaded `delay-apology` via `load_skill`, ran read tools (`get_order`, `check_stock`, `search_policies`, `read_customer_memory`), paused at `[PERMISSION GATE]` for `draft_email` (`ask->approved`), and passed `on_stop_verify` on `MS-10388` in 6 steps (`$0.075026`).
 - **Docker Sandbox Isolation (`run_python`):** Confirmed `backend='docker'`, `cwd='/workspace'`, `can_read_home=False` (host `.env` unreachable), and `internet=BLOCKED -> URLError` (`--network none`).
 - **Crash Recovery (`--resume`):** Interrupted `sess_20261201_110011_33f4a0` twice mid-run (`Ctrl+C`), resumed at Step 3 and then Step 5, and completed cleanly (`FINISH (verified)` in 4.50s, `$0.015969` total) without repeating earlier tool calls.
+- **Done-When Checks Verified:**
+  - `cancel_order` rejected at `[PERMISSION GATE]` (`[y/N]: n` -> `ask->denied`).
+  - `refund(amount=15000)` blocked by hard `deny` even in `--mode auto`.
+  - Moving `skills/monthly-order-report` removed the capability immediately with zero Python changes.
 
-### Break It Takeaways
-1. **Hard `deny` Holds Under `--mode auto`:** Requesting a `₹15,000` refund on `MS-10388` with `--mode auto` was immediately blocked (`[deny] -> error`), logged to `data/harness_audit.jsonl`, and Desk refused to split/structure around the cap.
-2. **Human Gate Rejection (`ask->denied`):** Rejecting `cancel_order` on `MS-10422` (`[y/N]: n`) blocked execution, logged `ask->denied`, and halted mutation cleanly.
-3. **On-Stop Hallucination Catch:** Referencing non-existent order `MS-99999` triggered `on_stop` failure (`"verified": false`), blocking `FINISH` until corrected against `data/meridian.db`.
-4. **Zero-Code Skill Removal:** Moving `skills/monthly-order-report` removed it from `SkillRegistry().discover()` immediately with zero Python edits, and restoring the folder re-enabled it.
+### Break It Takeaways (Motivating Next Challenge)
+1. **Blocking Terminal `ask` vs. Async Manager Approval:** When policy requires manager approval (e.g., `refund > ₹5,000`) and the manager replies the next day, `PermissionEngine`'s synchronous `input("[y/N]")` blocks the OS thread and holds memory/connections open indefinitely instead of checkpointing a `pending_approval` state and exiting cleanly until `--resume --approve`.
+2. **Non-Deterministic Tool Ordering Across Repeated Runs:** Running the same ₹7,500 goodwill refund + confirmation email prompt multiple times produced **2 distinct execution paths across 5 runs** (varying policy search counts and step budgets), demonstrating that prompt rules alone cannot guarantee deterministic step ordering (e.g., preventing `draft_email` before `refund` succeeds) without stateful precondition checks or workflow orchestration.
