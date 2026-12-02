@@ -20,3 +20,4 @@ data/memory_audit.jsonl
 data/security_audit.jsonl
 data/sessions/
 data/harness_audit.jsonl
+data/workflows.db

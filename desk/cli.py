@@ -3,6 +3,13 @@ import json
 from pathlib import Path
 import sys
 from desk.agent import run_agent
+from desk.workflow.refund_graph import (
+    apply_human_decision,
+    replay_workflow_from_step,
+    start_refund_workflow,
+)
+from desk.workflow.server import serve_approval_api
+from desk.workflow.store import WorkflowStore, format_timeline
 from desk.agent_tools import ask_with_tools_single_round
 from desk.client import ask_once, stream_chat
 from desk.extractor import extract_email
@@ -301,6 +308,45 @@ def main():
     extract_parser.add_argument("--model", default=None, help="Override Bedrock model ID")
 
     # 'eval' subcommand (Challenge 3)
+    wf_parser = subparsers.add_parser("workflow", help="Durable human-in-the-loop refund workflows")
+    wf_sub = wf_parser.add_subparsers(dest="wf_command", required=True)
+
+    wf_start = wf_sub.add_parser("start", help="Start a durable refund workflow")
+    wf_start.add_argument("request", help="Customer refund request text")
+    wf_start.add_argument("--model", default=None, help="Bedrock model ID override")
+
+    wf_status = wf_sub.add_parser("status", help="Inspect current workflow run state")
+    wf_status.add_argument("run_id", help="Workflow run ID (wf_...)")
+
+    wf_approve = wf_sub.add_parser("approve", help="Approve (and optionally edit amount) a paused workflow")
+    wf_approve.add_argument("run_id", help="Workflow run ID (wf_...)")
+    wf_approve.add_argument("--amount", type=float, default=None, help="Edited refund amount in INR")
+    wf_approve.add_argument("--approver", default="Operations Manager", help="Approver name")
+    wf_approve.add_argument("--reason", default="", help="Optional approval note")
+    wf_approve.add_argument("--model", default=None, help="Bedrock model ID override")
+
+    wf_reject = wf_sub.add_parser("reject", help="Reject a paused workflow")
+    wf_reject.add_argument("run_id", help="Workflow run ID (wf_...)")
+    wf_reject.add_argument("--approver", default="Operations Manager", help="Approver name")
+    wf_reject.add_argument("--reason", default="Manager rejected request", help="Rejection reason")
+    wf_reject.add_argument("--model", default=None, help="Bedrock model ID override")
+
+    wf_tl = wf_sub.add_parser("timeline", help="Print chronological state-transition timeline")
+    wf_tl.add_argument("run_id", help="Workflow run ID (wf_...)")
+
+    wf_esc = wf_sub.add_parser("escalate", help="Escalate paused approvals older than N hours")
+    wf_esc.add_argument("--hours", type=float, default=24.0, help="SLA timeout in hours (default: 24)")
+
+    wf_rep = wf_sub.add_parser("replay", help="Replay a workflow from a checkpoint step")
+    wf_rep.add_argument("run_id", help="Workflow run ID (wf_...)")
+    wf_rep.add_argument("--from-step", default="classify_request", help="Step to replay from")
+    wf_rep.add_argument("--prompt", default=None, help="Optional updated system prompt")
+    wf_rep.add_argument("--model", default=None, help="Bedrock model ID override")
+
+    wf_srv = wf_sub.add_parser("serve", help="Run lightweight HTTP approval webhook server")
+    wf_srv.add_argument("--host", default="127.0.0.1")
+    wf_srv.add_argument("--port", type=int, default=8780)
+
     eval_parser = subparsers.add_parser("eval", help="Evaluate extracted results against ground truth")
     eval_parser.add_argument("--results", type=Path, default=Path("results.jsonl"), help="Extracted results JSONL")
     eval_parser.add_argument("--truth", type=Path, default=Path("data/ground_truth.jsonl"),
@@ -389,6 +435,74 @@ def main():
             review_path=args.review,
             model_id=args.model,
         )
+    elif args.command == "workflow":
+        store = WorkflowStore()
+        if args.wf_command == "start":
+            res = start_refund_workflow(args.request, store=store, model_id=args.model)
+            st = res["state"]
+            print(f"[Workflow] run_id={res['run_id']} | status={res['status']} | step={res['current_step']}")
+            print(f"Routing  : {st.get('routing', {})}")
+            if res["status"] == "PAUSED_APPROVAL":
+                print(
+                    f"Paused for human approval. Process exited cleanly (no blocked terminal)."
+                    f"Approve as-is : desk workflow approve {res['run_id']}"
+                    f"Edit amount   : desk workflow approve {res['run_id']} --amount 5500"
+                    f"Reject        : desk workflow reject {res['run_id']} --reason "
+                )
+            elif "notification" in st:
+                print(f"Outbox   : {st['notification']['outbox_path']}")
+                print(f"Eval     : {st['notification']['evaluator_rounds']}")
+        elif args.wf_command == "status":
+            res = store.get_run(args.run_id)
+            print(f"run_id={res['run_id']} | status={res['status']} | step={res['current_step']} | escalated={bool(res['escalated'])}")
+            print(f"routing={res['state'].get('routing')}")
+            if "refund_execution" in res["state"]:
+                print(f"refund={res['state']['refund_execution']}")
+            if "notification" in res["state"]:
+                print(f"notification={res['state']['notification']}")
+        elif args.wf_command == "approve":
+            res = apply_human_decision(
+                run_id=args.run_id,
+                action="approve",
+                edited_amount_inr=args.amount,
+                approver=args.approver,
+                reason=args.reason,
+                store=store,
+                model_id=args.model,
+            )
+            st = res["state"]
+            print(f"[Workflow RESUMED] run_id={res['run_id']} | status={res['status']}")
+            print(f"Refund   : {st.get('refund_execution')}")
+            print(f"Outbox   : {st.get('notification', {}).get('outbox_path')}")
+            print(f"Eval     : {st.get('notification', {}).get('evaluator_rounds')}")
+        elif args.wf_command == "reject":
+            res = apply_human_decision(
+                run_id=args.run_id,
+                action="reject",
+                approver=args.approver,
+                reason=args.reason,
+                store=store,
+                model_id=args.model,
+            )
+            st = res["state"]
+            print(f"[Workflow RESUMED] run_id={res['run_id']} | status={res['status']}")
+            print(f"Outbox   : {st.get('notification', {}).get('outbox_path')}")
+        elif args.wf_command == "timeline":
+            print(format_timeline(store, args.run_id))
+        elif args.wf_command == "escalate":
+            esc = store.escalate_stale_approvals(timeout_hours=args.hours)
+            print(f"Escalated {len(esc)} stale workflow(s): {esc}")
+        elif args.wf_command == "replay":
+            res = replay_workflow_from_step(
+                run_id=args.run_id,
+                from_step=args.from_step,
+                custom_classify_prompt=args.prompt,
+                store=store,
+                model_id=args.model,
+            )
+            print(f"[Workflow REPLAYED] run_id={res['run_id']} | status={res['status']} | step={res['current_step']}")
+        elif args.wf_command == "serve":
+            serve_approval_api(host=args.host, port=args.port)
     elif args.command == "eval":
         evaluate_results(results_path=args.results, truth_path=args.truth)
 

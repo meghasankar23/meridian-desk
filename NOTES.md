@@ -200,3 +200,34 @@
 ### Break It Takeaways (Motivating Next Challenge)
 1. **Blocking Terminal `ask` vs. Async Manager Approval:** When policy requires manager approval (e.g., `refund > ₹5,000`) and the manager replies the next day, `PermissionEngine`'s synchronous `input("[y/N]")` blocks the OS thread and holds memory/connections open indefinitely instead of checkpointing a `pending_approval` state and exiting cleanly until `--resume --approve`.
 2. **Non-Deterministic Tool Ordering Across Repeated Runs:** Running the same ₹7,500 goodwill refund + confirmation email prompt multiple times produced **2 distinct execution paths across 5 runs** (varying policy search counts and step budgets), demonstrating that prompt rules alone cannot guarantee deterministic step ordering (e.g., preventing `draft_email` before `refund` succeeds) without stateful precondition checks or workflow orchestration.
+
+---
+
+## Challenge 11 — Durable Workflows with a Human in the Loop
+
+### What Was Built
+- `desk/workflow/store.py` (`WorkflowStore`, `run_with_retry`, `format_timeline`):
+  - Durable SQLite persistence (`data/workflows.db`) across three tables: `workflow_runs` (checkpointed step & JSON state), `workflow_transitions` (append-only state-transition audit log), and `idempotency_ledger` (at-most-once side-effect receipts).
+  - Exponential-backoff per-step retry wrapper (`run_with_retry`) logging `STEP_RETRY` events, plus `escalate_stale_approvals` for 24-hour SLA escalation.
+- `desk/workflow/refund_graph.py` (Deterministic 7-Step Refund Workflow):
+  - **Prompt Chaining:** `classify_request` (LLM structured JSON intake) $\rightarrow$ `fetch_order` (SQLite order + line-item lookup in `data/meridian.db`).
+  - **Parallelisation:** `parallel_checks` executes Policy RAG (`ask_with_rag`) and Fraud/duplicate-refund checks concurrently via `ThreadPoolExecutor`.
+  - **Routing:** `compute_and_route` deterministically routes `<= ₹5,000` to `AUTO_APPROVE`, `> ₹5,000` to `HUMAN_APPROVAL`, and invalid/fraud claims to `REJECT`.
+  - **Interrupt & Resume + Edit-the-Amount:** Pauses at `PAUSED_APPROVAL`, exits cleanly without holding terminal/RAM open, and resumes via `desk workflow approve <run_id> [--amount <edited_inr>]` or `reject`.
+  - **Idempotent Side Effects:** `execute_refund` and `draft_and_notify` check `idempotency_ledger` before executing, guaranteeing zero duplicate payouts or emails on crash/replay.
+  - **Evaluator-Optimiser Loop:** `draft_and_notify` runs a **Drafter LLM $\rightarrow$ Critic LLM** review loop (up to 2 revision rounds) before writing the customer email to `outbox/`.
+  - **Checkpoint Replay (`replay_workflow_from_step`):** Replays an existing run from any checkpoint step with an updated prompt.
+- `desk/workflow/server.py` & `desk/cli.py`:
+  - Added `desk workflow start | status | approve | reject | timeline | escalate | replay | serve` plus a lightweight HTTP approval endpoint (`GET /workflows/<id>`, `POST /workflows/<id>/decision`).
+
+### Key Benchmark & Verification Results
+- **Durable Pause, Restart & Edit-the-Amount (`wf_20261202_103037_a30ff8`):**
+  - Started ₹7,500 goodwill refund on `MS-10388`; paused at `PAUSED_APPROVAL` and exited cleanly.
+  - Resumed in a new process as Ops Manager Priya with edited amount **`--amount 6000`**, executed `TXN-A30FF8-MS-10388`, passed Evaluator-Optimiser on Round 1 (`score: 9/10`), and wrote `outbox/20261202T103725Z_wf_20261202_103037_a30ff8_ms-10388_refund.md`.
+- **Exactly-Once Idempotency:** Re-running `_step_execute_refund` and `_step_draft_and_notify` on `wf_20261202_103037_a30ff8` logged `IDEMPOTENCY_HIT` (`replay: True`) and reused `TXN-A30FF8-MS-10388` with zero duplicate side effects.
+- **10-Run Determinism:** Running the same refund request 10 times produced **1 unique step path (`10/10` identical order)** vs. non-deterministic LLM routing in Challenge 10.
+- **Checkpoint Replay:** Replaying `wf_20261202_120543_69548e` from `classify_request` with a stricter 5-word prompt updated the extracted reason cleanly.
+
+### Break It Takeaways (Motivating Next Challenge)
+1. **Single-Context Bottleneck on 500-Order Quarterly Audit:** Simulating a single sequential context window auditing 500 orders forced repeated rolling compactions (~15 minutes at ~1.8s/LLM turn) and evicted early and mid-run anomalies (`Order #3` and `Order #300` were both lost from active context while only tail `Order #498` remained intact).
+2. **Need for Map-Reduce / Multi-Agent Fan-Out:** Batch audits across hundreds of records require fan-out/fan-in worker isolation (each worker auditing one order or shard in a fresh context and emitting structured findings to an aggregator) rather than cramming 500 records into one linear conversation.
