@@ -229,5 +229,5 @@
 - **Checkpoint Replay:** Replaying `wf_20261202_120543_69548e` from `classify_request` with a stricter 5-word prompt updated the extracted reason cleanly.
 
 ### Break It Takeaways (Motivating Next Challenge)
-1. **Single-Context Bottleneck on 500-Order Quarterly Audit:** Simulating a single sequential context window auditing 500 orders forced repeated rolling compactions (~15 minutes at ~1.8s/LLM turn) and evicted early and mid-run anomalies (`Order #3` and `Order #300` were both lost from active context while only tail `Order #498` remained intact).
+1. **Single-Context Bottleneck on 500-Order Quarterly Audit:** Simulating a single sequential context window auditing 500 orders forced **17 rolling compactions** (~15 minutes at ~1.8s/LLM turn) and evicted early and mid-run anomalies (`Order #3` and `Order #300` were both lost from active context while only tail `Order #498` remained intact).
 2. **Need for Map-Reduce / Multi-Agent Fan-Out:** Batch audits across hundreds of records require fan-out/fan-in worker isolation (each worker auditing one order or shard in a fresh context and emitting structured findings to an aggregator) rather than cramming 500 records into one linear conversation.
